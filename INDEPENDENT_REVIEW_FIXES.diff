@@ -1,0 +1,2722 @@
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/.env.example /mnt/data/codeland_review_work/backend/.env.example
+--- /mnt/data/codeland_review_work/backend_original/.env.example	2026-12-06 11:07:58.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/.env.example	2026-12-06 11:56:44.970868885 +0000
+@@ -14,13 +14,15 @@
+ CODELAND_GUEST_RECOVERY_POLICY="compatible"
+ # Optional comma-separated extra allowed CORS origins (e.g. "https://admin.codeland.ir")
+ CORS_ALLOWED_ORIGINS=""
+-# Auth & payment endpoint rate limiting
++# Auth & payment endpoint rate limiting (in-process per instance; see DEPLOYMENT_PREREQUISITES.md for global edge limits)
+ # CODELAND_RATE_LIMIT_WINDOW_MS="900000"
+ # CODELAND_RATE_LIMIT_LOGIN_MAX="15"
+ # CODELAND_RATE_LIMIT_SESSION_MAX="30"
+ # CODELAND_RATE_LIMIT_ADMIN_LOGIN_MAX="10"
+ # CODELAND_RATE_LIMIT_PAYMENT_CREATE_MAX="20"
+ # CODELAND_RATE_LIMIT_PAYMENT_VERIFY_MAX="30"
++# CODELAND_RATE_LIMIT_PAYMENT_CALLBACK_MAX="120"
++# CODELAND_RATE_LIMIT_PAYMENT_WEBHOOK_MAX="120"
+ 
+ # Android application package ID used for Cafe Bazaar & Myket IAP verification
+ ANDROID_PACKAGE_NAME="ir.codeland.app"
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/DEPLOYMENT_PREREQUISITES.md /mnt/data/codeland_review_work/backend/DEPLOYMENT_PREREQUISITES.md
+--- /mnt/data/codeland_review_work/backend_original/DEPLOYMENT_PREREQUISITES.md	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/DEPLOYMENT_PREREQUISITES.md	2026-12-06 11:58:26.689609393 +0000
+@@ -0,0 +1,67 @@
++# CodeLand Deployment Prerequisites (Do Not Skip)
++
++This package is a reviewed source candidate only. It has **not** been deployed and has not modified production PostgreSQL. Follow this order only after the owner approves a production change window.
++
++## 1. Complete local verification first
++
++1. Merge the Android source into the complete Android repository without replacing its existing device ID generation or duplicating Hilt/Retrofit bindings.
++2. Add/confirm the dependencies described in `ANDROID_GRADLE_INTEGRATION.md`.
++3. Run `./gradlew :app:assembleDebug` and `./gradlew :app:testDebugUnitTest` in the complete Android project.
++4. From the complete backend project with dependencies installed, run `npm run lint`, `npm run build`, `npm run test:security`, `npm run test:auth`, and `npm run db:verify-prod`. Do not interpret Gemini's earlier test logs as fresh results for this independently corrected source.
++
++## 2. Database migration gate
++
++The new backend requires the additive migration `server/migrations/0002_admin_session_revocations.sql`. It creates `public.admin_session_revocations`, creates an expiry index, and grants the runtime role `ai_studio_app_user` SELECT/INSERT/UPDATE/DELETE access. The new runtime startup check intentionally refuses to start successfully until the table, columns, and privileges exist.
++
++Before applying it: create/verify a Cloud SQL backup, confirm the exact database is `cloud_sql_production_database`, use the separate privileged migration account (never the application runtime role), and obtain explicit owner approval. The supplied command is dry-run by default:
++
++```bash
++npm run db:migrate:admin-sessions
++```
++
++The following command performs production DDL and must not be run without that explicit approval and backup/change window:
++
++```bash
++npm run db:migrate:admin-sessions -- --apply
++```
++
++No migration has been applied by this review.
++
++## 3. Cloud Run environment configuration
++
++Configure secrets through Secret Manager / Cloud Run secret references, not source files. At minimum, the production service needs:
++
++- `CODELAND_TARGET_DB=cloud_sql_production_database`
++- Existing Cloud SQL runtime values: `SQL_HOST`, `SQL_USER=ai_studio_app_user`, `SQL_PASSWORD`
++- A generated high-entropy `CODELAND_ADMIN_API_KEY`
++- A separate high-entropy `CODELAND_ADMIN_SESSION_SECRET` (recommended)
++- `CODELAND_GUEST_RECOVERY_POLICY=compatible` during the Android migration window
++- Correct `APP_URL` and `CORS_ALLOWED_ORIGINS` for the actual deployed browser origin(s)
++
++Keep `IAP_SANDBOX=true` until Cafe Bazaar/Myket merchant credentials and verification have been tested. Keep `PAYMENT_GATEWAY_SANDBOX=true` until a real Zarinpal/Zibal merchant account, callback configuration and end-to-end sandbox transaction are validated. Do not set `PAYMENT_WEBHOOK_SECRET` unless a trusted relay actually signs webhook request bodies using the documented HMAC format.
++
++Do not overwrite existing SQL/IAP/payment secrets with blank values.
++
++## 4. Guest migration policy
++
++While `CODELAND_GUEST_RECOVERY_POLICY=compatible`, legacy guest accounts that have not yet bound a recovery secret can still be recovered using the old stable `deviceId`. This is a documented migration bridge and remains a security weakness for those legacy accounts. Release the Keystore-enabled APK, preserve the current `deviceId`, confirm recovery tokens are bound for active guest accounts, then schedule a separate approved change to `strict`. Do not switch to strict before measuring the migration, or older APK users may lose their ability to resume guest sessions.
++
++## 5. Rate-limiting boundary
++
++The bundled rate limiter is process-local. It limits each Node.js instance independently and does not provide a global quota across Cloud Run instances. Before treating login/session/payment limits as production-wide protection, configure an edge/WAF rate policy or adopt shared distributed counters. No Cloud Armor/load-balancer configuration is included in this source package.
++
++## 6. Deploy only to the existing service after approval
++
++After all prerequisites above pass, deploy this source to the existing Cloud Run service and region. Do not create a replacement service or change the Android base URL. Keep the prior revision available for rollback.
++
++Post-deploy smoke checks should include:
++
++- `GET /api/v1/health` reports the expected database, schema v5 and readiness.
++- `POST /api/v1/iap/verify` with `{}` and no Bearer token returns `401`, not `404`.
++- Protected learner routes reject missing/invalid tokens and mismatched user IDs.
++- Administrator routes reject learner Bearer tokens.
++- Public curriculum, config reads and guest session creation still work.
++- Sandbox payment tests never grant production entitlements.
++- The two existing service URLs resolve to the same intended service.
++
++**No production migration, environment-secret change, or Cloud Run deployment is authorized by inclusion of this document.**
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/ENDPOINT_AUDIT_MATRIX.md /mnt/data/codeland_review_work/backend/ENDPOINT_AUDIT_MATRIX.md
+--- /mnt/data/codeland_review_work/backend_original/ENDPOINT_AUDIT_MATRIX.md	2026-12-06 11:07:58.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/ENDPOINT_AUDIT_MATRIX.md	2026-12-06 11:58:26.690110094 +0000
+@@ -1,6 +1,6 @@
+ # CodeLand Complete Endpoint Audit Matrix & Completeness Report
+ 
+-Audit Date: 2026-12-05
++Audit Date: 2026-12-06
+ Baseline Compared: `public/codeland-backend-phase1.zip` & `public/codeland-backend-final.zip` vs current `/app/applet/server.ts`
+ Database Target: `cloud_sql_production_database` (Schema `v5`, PostgreSQL-only, zero mutations or DDL performed)
+ 
+@@ -16,9 +16,7 @@
+   - `GET /api/v1/payments/callback`
+   - `POST /api/v1/payments/webhook`
+   - `GET /api/v1/payments/:orderId`
+-- **Review Package Download Endpoints (`2`):**
+-  - `GET /codeland-modified-review-package.zip` (`/api/v1/backend/review-download.zip`)
+-  - `GET /codeland-android-review-package.zip` (`/api/v1/android/review-download.zip`)
++- **Private source export:** the historical backend archive route, if the archive is installed, is administrator-only and reads from `server/private/exports/`, never from Vite's `public/` directory. Temporary review ZIP download endpoints have been removed. The production build now refuses to copy known source/credential ZIPs or `.env` into `dist/`. The public Android UI bundle routes remain intentionally public; they contain the client integration kit, not the server repository or runtime secrets.
+ 
+ ---
+ 
+@@ -30,7 +28,7 @@
+ | `GET` | `/api/v1/openapi.json` | OpenAPI 3.1.0 specification | Public | None | `test:security` (13) | Updated with full payment lifecycle & analytics schemas. |
+ | `GET` | `/api/v1/docs-meta` | Docs UI endpoint metadata | Public | None | `tsc` & Vite build | None |
+ | `POST` | `/api/v1/auth/register` | Email/password signup or in-place device upgrade | Public (new email) / Conditional Bearer or `recoveryToken` (bound/strict device) | Scrypt salted hash; enforces Bearer or Keystore `recoveryToken` when upgrading bound/strict guest | `test:auth`, `test:security` (12) | Compatible with unbound legacy `deviceId` until bound/strict. |
+-| `POST` | `/api/v1/auth/login` | Email/password sign-in | Public (Rate Limited) | Verifies scrypt salted hash (`timingSafeEqual`); 30-day Bearer token; per-IP rate limiter (`429` + `Retry-After`) | `test:auth`, `test:security` (18) | Configurable via `RATE_LIMIT_LOGIN_*`. |
++| `POST` | `/api/v1/auth/login` | Email/password sign-in | Public (Rate Limited) | Verifies scrypt salted hash (`timingSafeEqual`); 30-day Bearer token; per-IP rate limiter (`429` + `Retry-After`) | `test:auth`, `test:security` (18) | Configurable via `CODELAND_RATE_LIMIT_LOGIN_MAX` and `CODELAND_RATE_LIMIT_WINDOW_MS`. |
+ | `POST` | `/api/v1/auth/logout` | Revoke active Bearer token | Learner | Requires valid Bearer (`401` otherwise); deletes token from `auth_tokens` | `test:auth` (2, 6) | None |
+ | `POST` | `/api/v1/auth/refresh` | Rotate Bearer token atomically | Learner | Single PostgreSQL transaction (`rotateAuthToken`) revokes old & inserts new; rejects expired/replayed tokens (`401`) | `test:auth` (1–6) | None |
+ | `GET` | `/api/v1/auth/me` | Fetch own profile, mastery & drill | Learner | Requires valid non-expired Bearer (`resolveUserFromBearer`) | `test:auth`, `test:security` (2) | None |
+@@ -47,26 +45,26 @@
+ | `GET` | `/api/v1/users` | List all learner profiles (sanitized) | Admin | `requireAdminAuth`; strips `passwordHash` & `securityMeta` | `test:security` (1, 7, 8, 9) | None |
+ | `GET` | `/api/v1/leaderboard` | Top learners by XP/streak | Public | Public projection only (`rank`, `displayName`, `xp`, `streakDays`, `levelTitle`); masks email-formatted displayNames (`le***@example.com`) | `test:security` (15) | Zero `userId`, `email`, `deviceId`, or `securityMeta` exposed. |
+ | `POST` | `/api/v1/users/session` | Create or resume Android guest session | Public (Rate Limited) / Secret-protected (bound/strict) | Issues `recoveryToken` (`SHA-256` stored); blocks `displayName` overwrite without proof; `409` on password accounts; `401` on bound/strict without proof; per-IP rate limited (`429`) | `test:security` (12, 18) | Compatible for unbound legacy guests while `CODELAND_GUEST_RECOVERY_POLICY=compatible`. |
+-| `POST` | `/api/v1/users/session/recovery/bind` | Bind/rotate Keystore recovery secret | Learner | Requires valid Bearer; marks `guestRecoveryBoundByClient=true` and returns `recoveryToken` | `test:security` (12) | Implemented in Android `CodeLandAppNav.kt` & `CodeLandKeystoreTokenStore.kt`. |
++| `POST` | `/api/v1/users/session/recovery/bind` | Bind/rotate Keystore recovery secret | Learner | Requires valid Bearer; marks `guestRecoveryBoundByClient=true` and returns `recoveryToken` | `test:security` (12) | Source implementation included in the separate Android review ZIP; Retrofit/Hilt module included, but app-level Gradle/DI graph omitted and must be merged/built in the complete Android repository. |
+ | `GET` | `/api/v1/users/:userId` | Get specific learner profile | Learner | `resolveAuthenticatedUser` with `expectedUserId: params.userId` (`401`/`403`) | `test:security` (2, 4) | None |
+ | `PATCH` | `/api/v1/users/:userId/settings` | Update profile displayName & prefs | Learner | `resolveAuthenticatedUser` with `expectedUserId: params.userId` (`401`/`403`) | `test:security` (2, 4) | None |
+ | `POST` | `/api/v1/progress/complete-level` | Grade 5-question level quiz | Learner | `resolveAuthenticatedUser` with `explicitUserId: body.userId` (`401`/`403`) | `test:security` (2, 10) | None |
+ | `POST` | `/api/v1/progress/daily-challenge` | Submit daily challenge answer | Learner | `resolveAuthenticatedUser` with `explicitUserId: body.userId` (`401`/`403`) | `test:security` (2, 6) | None |
+ | `POST` | `/api/v1/share/track` | Track Instagram share card event | Optional Auth | `explicitUserId` Bearer check if `body.userId` provided (`401`/`403`); anonymous (`'anonymous'`) if omitted | `test:security` (2, 6, 13) | None |
+ | `POST` | `/api/v1/iap/verify` | Verify Cafe Bazaar / Myket purchase | Learner | `resolveAuthenticatedUser` with `explicitUserId: body.userId` (`401`/`403`); cross-user replay -> `409` | `test:security` (2, 3, 5, 11) | Preserved intact for Bazaar/Myket IAP flows. |
+-| `POST` | `/api/v1/payments/create` | Create pending PSP payment order | Learner (Rate Limited) | Bearer auth; server-side SKU price; SSRF-safe HTTPS Zarinpal/Zibal adapter; validated `callbackUrl`; order TTL (`PAYMENT_ORDER_TTL_MINUTES`); rate limited | `test:security` (2, 13, 17, 18) | Sandbox when `PAYMENT_GATEWAY_SANDBOX="true"`; live requires `PAYMENT_GATEWAY_MERCHANT_ID`. |
++| `POST` | `/api/v1/payments/create` | Create pending PSP payment order | Learner (Rate Limited) | Bearer auth; durable `initializing` order persisted before contacting PSP; server-side SKU price; provider-host allowlisted HTTPS Zarinpal/Zibal adapter; validated `callbackUrl`; provider authority persisted before checkout response; rate limited | `test:security` (2, 13, 17, 18) | If the PSP accepted but authority persistence fails, order remains `initializing`; a provider callback must verify authority and reconcile it. Callback is IP-rate-limited (per instance). Sandbox when `PAYMENT_GATEWAY_SANDBOX="true"`. |
+ | `GET` | `/api/v1/payments/sandbox-checkout` | Sandbox checkout notice | Public (Sandbox info) | Informational JSON only (`sandbox: true`, `entitlementsGranted: false`); **never grants entitlements** | `test:security` (17) | Strictly sandbox-only. |
+-| `GET` | `/api/v1/payments/callback` | Browser / deep-link PSP callback | Gateway Callback | Verifies order & authority, handles `Status=NOK`/`cancelled`, expires TTL (`410`), atomic `claimPendingPaymentOrderStatus`, grants live entitlements (sandbox **never** grants), redirects safely to `codeland://` / same-origin | `test:security` (17) | Live orders verify against merchant PSP API before unlocking. |
+-| `POST` | `/api/v1/payments/webhook` | Signed PSP webhook reconciliation | Signed HMAC Webhook | Fail-closed `501` if `PAYMENT_WEBHOOK_SECRET` unset; raw-body HMAC-SHA256 `X-Payment-Signature`; TTL check; atomic claim + replay protection; sandbox **never** grants entitlements | `test:security` (17) | Configure `PAYMENT_WEBHOOK_SECRET` if using server-to-server webhook relay. |
+-| `GET` | `/api/v1/payments/:orderId` | Poll payment order status | Learner | Requires Bearer + order ownership (`401`/`403`); auto-expires stale pending orders (`PAYMENT_ORDER_TTL_MINUTES`) | `test:security` (17) | Returns `expired` & `ttlMinutes`. |
+-| `POST` | `/api/v1/payments/verify` | Verify PSP order & grant live SKU | Learner (Rate Limited) | Bearer + ownership (`403`) + authority match + TTL expiration (`410`) + atomic `claimPendingPaymentOrderStatus` (`409` concurrent lock); rate limited (`429`); sandbox **never** grants production SKUs | `test:security` (2, 13, 17, 18) | Never fakes real merchant verification; fails closed if live merchant unconfigured. |
++| `GET` | `/api/v1/payments/callback` | Browser / deep-link PSP callback | Gateway Callback | Verifies provider authority and amount before finalization; can reconcile durable `initializing` orders after transient authority-write failure; handles cancellations and TTL; commits payment status + user entitlement in one PostgreSQL transaction; redirects only to validated `codeland://` / same-origin | `test:security` (17) | PSP callback URL must be configured and reachable; per-instance callback limiter is not a global Cloud Run limit. |
++| `POST` | `/api/v1/payments/webhook` | Signed PSP webhook reconciliation | Signed HMAC Webhook | Fail-closed `501` if `PAYMENT_WEBHOOK_SECRET` unset; raw-body HMAC-SHA256 `X-Payment-Signature`; can reconcile initializing orders; verifies with PSP API; payment status + entitlements commit atomically; sandbox **never** grants entitlements | `test:security` (17) | A provider/relay must actually be configured to deliver signed webhooks; do not assume Zarinpal/Zibal send this app-specific HMAC format natively; webhook is IP-rate-limited per instance. |
++| `GET` | `/api/v1/payments/:orderId` | Poll payment order status | Learner | Requires Bearer + order ownership (`401`/`403`); auto-expires stale pending/initializing orders (`PAYMENT_ORDER_TTL_MINUTES`) | `test:security` (17) | Returns `expired` & `ttlMinutes`. |
++| `POST` | `/api/v1/payments/verify` | Verify PSP order & grant live SKU | Learner (Rate Limited) | Bearer + ownership (`403`) + authority match + TTL expiration (`410`) + atomic order/user entitlement transaction (`409` concurrent claim); rejects `initializing` orders until callback reconciliation; rate limited (`429`); sandbox **never** grants production SKUs | `test:security` (2, 13, 17, 18) | Never fakes real merchant verification; fails closed if live merchant unconfigured. |
+ | `POST` | `/api/v1/admin/levels` | Create curriculum level | Admin | `requireAdminAuth` | `test:security` (1, 7, 8) | None |
+ | `PUT` | `/api/v1/admin/levels/:levelId` | Update curriculum level | Admin | `requireAdminAuth` | `test:security` (1, 7, 8) | None |
+ | `DELETE` | `/api/v1/admin/levels/:levelId` | Delete level (min 1 per region) | Admin | `requireAdminAuth` | `test:security` (1, 7, 8) | None |
+ | `POST` | `/api/v1/admin/daily-tips` | Add new daily coding tip | Admin | `requireAdminAuth` | `test:security` (1, 7, 8) | None |
++| `GET` | `/api/v1/backend/download.zip` (and `/codeland-backend-phase1.zip`) | Optional historical backend source archive | Admin | `requireAdminAuth`; reads only `server/private/exports/`, never Vite `public/` | Route inspection | Returns 404 if private archive is not provisioned; do not copy source ZIPs into `public/`. |
+ | `GET` | `/api/v1/kotlin-kit` | Generate Android Retrofit/model kit | Public | None (includes `CodeLandKeystoreTokenStore.kt`, `gradle/libs.versions.toml`, `CodeLandApiService.kt`) | `server.ts` & UI | None |
+ | `GET` | `/codeland-android-kotlin-ui.*` | Download Android Jetpack Compose UI | Public | None | Live download check | Includes Keystore + `bindRecovery` VM updates. |
+-| `GET` | `/codeland-modified-review-package.zip` & `/codeland-android-review-package.zip` | Download review ZIP packages | Public | None | Live download check | Added for pre-deploy code review. |
+ | `GET` | `/api/v1/analytics/status` | Matomo config status | Public | Booleans/siteId only; no auth tokens exposed | `server.ts` | None |
+ | `POST` | `/api/v1/analytics/track` | Forward telemetry event to Matomo | Optional Auth (Anonymous OK) | Validates non-empty string `body.userId`; rejects unauthenticated `body.userId` (`401`) or mismatched Bearer `userId` (`403`); anonymous when omitted | `test:security` (14) | Fixed; preserves anonymous telemetry. |
+ | `GET` | `/api/v1/learning/path` | Ordered learning path + user status | Public (omitted) / Learner (`?userId=`) | `allowAnonymous` when omitted; strict Bearer + `explicitUserId` check (`401`/`403`) when `?userId=` passed | `test:security` (2, 6) | None |
+@@ -76,12 +74,41 @@
+ | `POST` | `/api/v1/learning/mistakes/:mistakeId/repair` | Repair mistake & restore heart | Learner | `resolveAuthenticatedUser` with `explicitUserId: body.userId` (`401`/`403`) | `test:security` (2) | None |
+ | `POST` | `/api/v1/learning/srs/:conceptId/review` | Submit spaced-repetition check | Learner | `resolveAuthenticatedUser` with `explicitUserId: body.userId` (`401`/`403`) | `test:security` (2) | None |
+ | `PATCH` | `/api/v1/learning/goals` | Update daily XP goal / freeze / heart | Learner | `resolveAuthenticatedUser` with `explicitUserId: body.userId` (`401`/`403`); strips `securityMeta` | `test:security` (2) | None |
+-| `GET` | `/api/v1/learning/export` | Plaintext curriculum + engine export | Public | None (curriculum + non-secret `server/db.ts` source) | `server.ts` | None |
++| `GET` | `/api/v1/learning/export` | Plaintext curriculum + engine export | Public | Curriculum/learning docs only; backend implementation source is not included | `server.ts` | None |
+ 
+ ---
+ 
+ ## 3. External Operational Dependencies Before Production Cutover
+-All 8 code-level security & payment lifecycle items are implemented and verified in automated tests. Only external runtime configuration / client release steps remain:
+-1. **Android Studio Compilation:** Build `codeland-android-review-package.zip` in Android Studio / Gradle (container environment provides Node.js/Vite only, no Android SDK/Gradle). Static contract parity with backend DTOs is verified.
+-2. **Legacy `deviceId`-Only Cutover:** Deploy backend initially with `CODELAND_GUEST_RECOVERY_POLICY="compatible"` while existing APK users upgrade to the Keystore-enabled build (`bindGuestRecovery`), then switch Cloud Run env to `CODELAND_GUEST_RECOVERY_POLICY="strict"`.
+-3. **Cloud Run Production Secrets:** Set `CODELAND_ADMIN_API_KEY`, `CODELAND_ADMIN_SESSION_SECRET` (and optionally `CODELAND_ADMIN_SESSION_SECRET_PREVIOUS` during key rotation), and for live Zarinpal/Zibal payments configure `PAYMENT_GATEWAY_SANDBOX="false"`, `PAYMENT_GATEWAY_PROVIDER`, `PAYMENT_GATEWAY_MERCHANT_ID`, `PAYMENT_GATEWAY_BASE_URL`, and optionally `PAYMENT_WEBHOOK_SECRET`.
++The reviewed source contains the code-level security and payment lifecycle changes, but production cutover is **not yet approved**. These operations remain:
++1. **Android Studio Compilation:** Merge the supplied Android source with the full app Gradle/DI project and compile in Android Studio. This uploaded Android ZIP does not contain `app/build.gradle.kts`, root Gradle files, wrapper, or the complete Hilt provider graph; see `ANDROID_GRADLE_INTEGRATION.md`. The provided `@Named("CodeLand")` client/Retrofit providers must be merged without duplicating existing bindings.
++2. **Required database migration 0002:** Before the new backend revision starts, run `server/migrations/0002_admin_session_revocations.sql` against `cloud_sql_production_database` using the privileged migration account. It creates the shared admin-session revocation table and grants SELECT/INSERT/UPDATE/DELETE to `ai_studio_app_user`. The runtime startup check intentionally fails until the table and grants exist. The supplied `npm run db:migrate:admin-sessions` is dry-run by default; `--apply` is a production DDL operation and requires explicit approval.
++3. **Legacy `deviceId`-Only Cutover:** Initially keep `CODELAND_GUEST_RECOVERY_POLICY="compatible"` while existing APK users upgrade to the Keystore-enabled build (`bindGuestRecovery`). Legacy unbound guests remain recoverable using deviceId alone during this bridge. Switch to `strict` only after telemetry confirms active guests have bound recovery tokens and the updated APK is released.
++4. **Cloud Run Production Secrets:** Set `CODELAND_ADMIN_API_KEY`, `CODELAND_ADMIN_SESSION_SECRET` (and optionally `CODELAND_ADMIN_SESSION_SECRET_PREVIOUS` during rotation). For live Zarinpal/Zibal payments, only after merchant validation configure `PAYMENT_GATEWAY_SANDBOX="false"`, select `gateway` (`zarinpal` or `zibal`) in the create-payment request, and set `PAYMENT_GATEWAY_MERCHANT_ID`, `PAYMENT_GATEWAY_BASE_URL`, and `PAYMENT_WEBHOOK_SECRET` only when a trusted HMAC webhook relay is configured.
++5. **Live gateway validation:** Test with the actual merchant account and provider sandbox/live environment. The automated test harness stubs the PSP responses; it does not prove a real merchant integration works end-to-end.
++6. **Production artifact hygiene:** Ensure the deployed build context contains no temporary source/review ZIPs in `public/`; Vite prebuild guard rejects known sensitive artifact names.
++
++## Independent Review Additions (2026-12-06)
++
++**Important verification timing:** the historical `db:verify-prod` PASS quoted in the earlier Gemini-generated report predates migration `0002`. This corrected source adds `admin_session_revocations` as a required table and requires the `ai_studio_app_user` CRUD grants. Therefore, a fresh full `npm run db:verify-prod` is expected to fail until migration 0002 has been explicitly applied. Do not interpret the earlier schema-v5 PASS as evidence that migration 0002 is already present.
++
++- Added `admin_session_revocations` as a new required shared table so administrator logout revocation works across Cloud Run instances. Migration 0002 now also grants the existing runtime role `ai_studio_app_user` the minimum CRUD permissions required. Apply `server/migrations/0002_admin_session_revocations.sql` before deploying this backend; `npm run db:migrate:admin-sessions` is dry-run by default, and `--apply` is deliberately explicit. Production database was not changed during this review.
++- Payment creation now persists an `initializing` order before contacting the PSP. If provider authority persistence fails after PSP initialization, the provider callback can recover the same order after independently verifying the authority. Payment status and entitlement writes run in one PostgreSQL transaction.
++- Zarinpal checkout now redirects to the documented payment-page host (`www.zarinpal.com` for live) rather than the REST API hostname. Server-side PSP requests now enforce an exact provider hostname allowlist (Zarinpal API/sandbox hosts or `gateway.zibal.ir`), not merely HTTPS/public-IP checks.
++- The historical source archive path is outside `public/`, and Vite prebuild checks reject known confidential artifacts under `public/`.
++
++
++## 4. Independent Review: Remaining Operational Limitations
++
++### Per-instance rate limiting
++The current `server/rateLimit.ts` limiter stores counters in a process-local JavaScript `Map`. It limits requests reaching each Node.js instance, but counters are **not shared across Cloud Run instances** and reset when an instance restarts. Treat these limits as a useful per-instance safeguard, not a global brute-force control. Before public production exposure, configure an edge/WAF rate limit (for example, Cloud Armor where the service is fronted by a supported load balancer) or replace the store with a shared distributed limiter. The repository does not contain Cloud Armor or other edge configuration.
++
++### Payment provider boundaries
++- Zarinpal and Zibal REST calls are restricted to provider-specific HTTPS hostnames to prevent arbitrary outbound URLs. The customer checkout redirect is a separate URL from the API host.
++- `POST /api/v1/payments/webhook` uses this application's raw-body HMAC-SHA256 contract. It is not proof that Zarinpal or Zibal natively send this exact signature format. Enable it only when a trusted relay is configured to sign the provider event using `PAYMENT_WEBHOOK_SECRET`; the normal provider redirect callback still independently verifies the transaction with the provider API.
++- No real merchant transaction has been performed as part of this review. Keep `PAYMENT_GATEWAY_SANDBOX="true"` until merchant credentials, provider dashboard callback settings, amounts/currency, and sandbox round-trip have been tested.
++
++### Android migration detail
++The new Android package uses `CodeLandKeystoreTokenStore` for bearer and recovery secrets. It does not contain the original app's `RemoteSessionStore` implementation or app-level device-ID wiring. When merging, keep the existing persisted `deviceId` exactly stable; the backend's `compatible` bridge lets an unbound legacy guest resume by that existing device ID, then the new client can bind and persist its recovery token. Do not generate a fresh device ID during the migration. The old encrypted bearer token store is not directly imported by the new store; bootstrap obtains a fresh bearer from the compatible session endpoint, provided it sends the same device ID.
++
++### Database migration gate
++The backend startup check requires migration `0002_admin_session_revocations.sql` and the CRUD grants for `ai_studio_app_user`. The migration is additive, but applying it changes production schema and requires explicit approval, a verified backup/change window, and the correct privileged migration account. It has **not** been run.
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/INDEPENDENT_REVIEW_FIXES.diff /mnt/data/codeland_review_work/backend/INDEPENDENT_REVIEW_FIXES.diff
+--- /mnt/data/codeland_review_work/backend_original/INDEPENDENT_REVIEW_FIXES.diff	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/INDEPENDENT_REVIEW_FIXES.diff	2026-12-06 11:59:33.119311616 +0000
+@@ -0,0 +1,203 @@
++diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/.env.example /mnt/data/codeland_review_work/backend/.env.example
++--- /mnt/data/codeland_review_work/backend_original/.env.example	2026-12-06 11:07:58.000000000 +0000
+++++ /mnt/data/codeland_review_work/backend/.env.example	2026-12-06 11:56:44.970868885 +0000
++@@ -14,13 +14,15 @@
++ CODELAND_GUEST_RECOVERY_POLICY="compatible"
++ # Optional comma-separated extra allowed CORS origins (e.g. "https://admin.codeland.ir")
++ CORS_ALLOWED_ORIGINS=""
++-# Auth & payment endpoint rate limiting
+++# Auth & payment endpoint rate limiting (in-process per instance; see DEPLOYMENT_PREREQUISITES.md for global edge limits)
++ # CODELAND_RATE_LIMIT_WINDOW_MS="900000"
++ # CODELAND_RATE_LIMIT_LOGIN_MAX="15"
++ # CODELAND_RATE_LIMIT_SESSION_MAX="30"
++ # CODELAND_RATE_LIMIT_ADMIN_LOGIN_MAX="10"
++ # CODELAND_RATE_LIMIT_PAYMENT_CREATE_MAX="20"
++ # CODELAND_RATE_LIMIT_PAYMENT_VERIFY_MAX="30"
+++# CODELAND_RATE_LIMIT_PAYMENT_CALLBACK_MAX="120"
+++# CODELAND_RATE_LIMIT_PAYMENT_WEBHOOK_MAX="120"
++ 
++ # Android application package ID used for Cafe Bazaar & Myket IAP verification
++ ANDROID_PACKAGE_NAME="ir.codeland.app"
++diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/DEPLOYMENT_PREREQUISITES.md /mnt/data/codeland_review_work/backend/DEPLOYMENT_PREREQUISITES.md
++--- /mnt/data/codeland_review_work/backend_original/DEPLOYMENT_PREREQUISITES.md	1970-01-01 00:00:00.000000000 +0000
+++++ /mnt/data/codeland_review_work/backend/DEPLOYMENT_PREREQUISITES.md	2026-12-06 11:58:26.689609393 +0000
++@@ -0,0 +1,67 @@
+++# CodeLand Deployment Prerequisites (Do Not Skip)
+++
+++This package is a reviewed source candidate only. It has **not** been deployed and has not modified production PostgreSQL. Follow this order only after the owner approves a production change window.
+++
+++## 1. Complete local verification first
+++
+++1. Merge the Android source into the complete Android repository without replacing its existing device ID generation or duplicating Hilt/Retrofit bindings.
+++2. Add/confirm the dependencies described in `ANDROID_GRADLE_INTEGRATION.md`.
+++3. Run `./gradlew :app:assembleDebug` and `./gradlew :app:testDebugUnitTest` in the complete Android project.
+++4. From the complete backend project with dependencies installed, run `npm run lint`, `npm run build`, `npm run test:security`, `npm run test:auth`, and `npm run db:verify-prod`. Do not interpret Gemini's earlier test logs as fresh results for this independently corrected source.
+++
+++## 2. Database migration gate
+++
+++The new backend requires the additive migration `server/migrations/0002_admin_session_revocations.sql`. It creates `public.admin_session_revocations`, creates an expiry index, and grants the runtime role `ai_studio_app_user` SELECT/INSERT/UPDATE/DELETE access. The new runtime startup check intentionally refuses to start successfully until the table, columns, and privileges exist.
+++
+++Before applying it: create/verify a Cloud SQL backup, confirm the exact database is `cloud_sql_production_database`, use the separate privileged migration account (never the application runtime role), and obtain explicit owner approval. The supplied command is dry-run by default:
+++
+++```bash
+++npm run db:migrate:admin-sessions
+++```
+++
+++The following command performs production DDL and must not be run without that explicit approval and backup/change window:
+++
+++```bash
+++npm run db:migrate:admin-sessions -- --apply
+++```
+++
+++No migration has been applied by this review.
+++
+++## 3. Cloud Run environment configuration
+++
+++Configure secrets through Secret Manager / Cloud Run secret references, not source files. At minimum, the production service needs:
+++
+++- `CODELAND_TARGET_DB=cloud_sql_production_database`
+++- Existing Cloud SQL runtime values: `SQL_HOST`, `SQL_USER=ai_studio_app_user`, `SQL_PASSWORD`
+++- A generated high-entropy `CODELAND_ADMIN_API_KEY`
+++- A separate high-entropy `CODELAND_ADMIN_SESSION_SECRET` (recommended)
+++- `CODELAND_GUEST_RECOVERY_POLICY=compatible` during the Android migration window
+++- Correct `APP_URL` and `CORS_ALLOWED_ORIGINS` for the actual deployed browser origin(s)
+++
+++Keep `IAP_SANDBOX=true` until Cafe Bazaar/Myket merchant credentials and verification have been tested. Keep `PAYMENT_GATEWAY_SANDBOX=true` until a real Zarinpal/Zibal merchant account, callback configuration and end-to-end sandbox transaction are validated. Do not set `PAYMENT_WEBHOOK_SECRET` unless a trusted relay actually signs webhook request bodies using the documented HMAC format.
+++
+++Do not overwrite existing SQL/IAP/payment secrets with blank values.
+++
+++## 4. Guest migration policy
+++
+++While `CODELAND_GUEST_RECOVERY_POLICY=compatible`, legacy guest accounts that have not yet bound a recovery secret can still be recovered using the old stable `deviceId`. This is a documented migration bridge and remains a security weakness for those legacy accounts. Release the Keystore-enabled APK, preserve the current `deviceId`, confirm recovery tokens are bound for active guest accounts, then schedule a separate approved change to `strict`. Do not switch to strict before measuring the migration, or older APK users may lose their ability to resume guest sessions.
+++
+++## 5. Rate-limiting boundary
+++
+++The bundled rate limiter is process-local. It limits each Node.js instance independently and does not provide a global quota across Cloud Run instances. Before treating login/session/payment limits as production-wide protection, configure an edge/WAF rate policy or adopt shared distributed counters. No Cloud Armor/load-balancer configuration is included in this source package.
+++
+++## 6. Deploy only to the existing service after approval
+++
+++After all prerequisites above pass, deploy this source to the existing Cloud Run service and region. Do not create a replacement service or change the Android base URL. Keep the prior revision available for rollback.
+++
+++Post-deploy smoke checks should include:
+++
+++- `GET /api/v1/health` reports the expected database, schema v5 and readiness.
+++- `POST /api/v1/iap/verify` with `{}` and no Bearer token returns `401`, not `404`.
+++- Protected learner routes reject missing/invalid tokens and mismatched user IDs.
+++- Administrator routes reject learner Bearer tokens.
+++- Public curriculum, config reads and guest session creation still work.
+++- Sandbox payment tests never grant production entitlements.
+++- The two existing service URLs resolve to the same intended service.
+++
+++**No production migration, environment-secret change, or Cloud Run deployment is authorized by inclusion of this document.**
++diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/ENDPOINT_AUDIT_MATRIX.md /mnt/data/codeland_review_work/backend/ENDPOINT_AUDIT_MATRIX.md
++--- /mnt/data/codeland_review_work/backend_original/ENDPOINT_AUDIT_MATRIX.md	2026-12-06 11:07:58.000000000 +0000
+++++ /mnt/data/codeland_review_work/backend/ENDPOINT_AUDIT_MATRIX.md	2026-12-06 11:58:26.690110094 +0000
++@@ -1,6 +1,6 @@
++ # CodeLand Complete Endpoint Audit Matrix & Completeness Report
++ 
++-Audit Date: 2026-12-05
+++Audit Date: 2026-12-06
++ Baseline Compared: `public/codeland-backend-phase1.zip` & `public/codeland-backend-final.zip` vs current `/app/applet/server.ts`
++ Database Target: `cloud_sql_production_database` (Schema `v5`, PostgreSQL-only, zero mutations or DDL performed)
++ 
++@@ -16,9 +16,7 @@
++   - `GET /api/v1/payments/callback`
++   - `POST /api/v1/payments/webhook`
++   - `GET /api/v1/payments/:orderId`
++-- **Review Package Download Endpoints (`2`):**
++-  - `GET /codeland-modified-review-package.zip` (`/api/v1/backend/review-download.zip`)
++-  - `GET /codeland-android-review-package.zip` (`/api/v1/android/review-download.zip`)
+++- **Private source export:** the historical backend archive route, if the archive is installed, is administrator-only and reads from `server/private/exports/`, never from Vite's `public/` directory. Temporary review ZIP download endpoints have been removed. The production build now refuses to copy known source/credential ZIPs or `.env` into `dist/`. The public Android UI bundle routes remain intentionally public; they contain the client integration kit, not the server repository or runtime secrets.
++ 
++ ---
++ 
++@@ -30,7 +28,7 @@
++ | `GET` | `/api/v1/openapi.json` | OpenAPI 3.1.0 specification | Public | None | `test:security` (13) | Updated with full payment lifecycle & analytics schemas. |
++ | `GET` | `/api/v1/docs-meta` | Docs UI endpoint metadata | Public | None | `tsc` & Vite build | None |
++ | `POST` | `/api/v1/auth/register` | Email/password signup or in-place device upgrade | Public (new email) / Conditional Bearer or `recoveryToken` (bound/strict device) | Scrypt salted hash; enforces Bearer or Keystore `recoveryToken` when upgrading bound/strict guest | `test:auth`, `test:security` (12) | Compatible with unbound legacy `deviceId` until bound/strict. |
++-| `POST` | `/api/v1/auth/login` | Email/password sign-in | Public (Rate Limited) | Verifies scrypt salted hash (`timingSafeEqual`); 30-day Bearer token; per-IP rate limiter (`429` + `Retry-After`) | `test:auth`, `test:security` (18) | Configurable via `RATE_LIMIT_LOGIN_*`. |
+++| `POST` | `/api/v1/auth/login` | Email/password sign-in | Public (Rate Limited) | Verifies scrypt salted hash (`timingSafeEqual`); 30-day Bearer token; per-IP rate limiter (`429` + `Retry-After`) | `test:auth`, `test:security` (18) | Configurable via `CODELAND_RATE_LIMIT_LOGIN_MAX` and `CODELAND_RATE_LIMIT_WINDOW_MS`. |
++ | `POST` | `/api/v1/auth/logout` | Revoke active Bearer token | Learner | Requires valid Bearer (`401` otherwise); deletes token from `auth_tokens` | `test:auth` (2, 6) | None |
++ | `POST` | `/api/v1/auth/refresh` | Rotate Bearer token atomically | Learner | Single PostgreSQL transaction (`rotateAuthToken`) revokes old & inserts new; rejects expired/replayed tokens (`401`) | `test:auth` (1–6) | None |
++ | `GET` | `/api/v1/auth/me` | Fetch own profile, mastery & drill | Learner | Requires valid non-expired Bearer (`resolveUserFromBearer`) | `test:auth`, `test:security` (2) | None |
++@@ -47,26 +45,26 @@
++ | `GET` | `/api/v1/users` | List all learner profiles (sanitized) | Admin | `requireAdminAuth`; strips `passwordHash` & `securityMeta` | `test:security` (1, 7, 8, 9) | None |
++ | `GET` | `/api/v1/leaderboard` | Top learners by XP/streak | Public | Public projection only (`rank`, `displayName`, `xp`, `streakDays`, `levelTitle`); masks email-formatted displayNames (`le***@example.com`) | `test:security` (15) | Zero `userId`, `email`, `deviceId`, or `securityMeta` exposed. |
++ | `POST` | `/api/v1/users/session` | Create or resume Android guest session | Public (Rate Limited) / Secret-protected (bound/strict) | Issues `recoveryToken` (`SHA-256` stored); blocks `displayName` overwrite without proof; `409` on password accounts; `401` on bound/strict without proof; per-IP rate limited (`429`) | `test:security` (12, 18) | Compatible for unbound legacy guests while `CODELAND_GUEST_RECOVERY_POLICY=compatible`. |
++-| `POST` | `/api/v1/users/session/recovery/bind` | Bind/rotate Keystore recovery secret | Learner | Requires valid Bearer; marks `guestRecoveryBoundByClient=true` and returns `recoveryToken` | `test:security` (12) | Implemented in Android `CodeLandAppNav.kt` & `CodeLandKeystoreTokenStore.kt`. |
+++| `POST` | `/api/v1/users/session/recovery/bind` | Bind/rotate Keystore recovery secret | Learner | Requires valid Bearer; marks `guestRecoveryBoundByClient=true` and returns `recoveryToken` | `test:security` (12) | Source implementation included in the separate Android review ZIP; Retrofit/Hilt module included, but app-level Gradle/DI graph omitted and must be merged/built in the complete Android repository. |
++ | `GET` | `/api/v1/users/:userId` | Get specific learner profile | Learner | `resolveAuthenticatedUser` with `expectedUserId: params.userId` (`401`/`403`) | `test:security` (2, 4) | None |
++ | `PATCH` | `/api/v1/users/:userId/settings` | Update profile displayName & prefs | Learner | `resolveAuthenticatedUser` with `expectedUserId: params.userId` (`401`/`403`) | `test:security` (2, 4) | None |
++ | `POST` | `/api/v1/progress/complete-level` | Grade 5-question level quiz | Learner | `resolveAuthenticatedUser` with `explicitUserId: body.userId` (`401`/`403`) | `test:security` (2, 10) | None |
++ | `POST` | `/api/v1/progress/daily-challenge` | Submit daily challenge answer | Learner | `resolveAuthenticatedUser` with `explicitUserId: body.userId` (`401`/`403`) | `test:security` (2, 6) | None |
++ | `POST` | `/api/v1/share/track` | Track Instagram share card event | Optional Auth | `explicitUserId` Bearer check if `body.userId` provided (`401`/`403`); anonymous (`'anonymous'`) if omitted | `test:security` (2, 6, 13) | None |
++ | `POST` | `/api/v1/iap/verify` | Verify Cafe Bazaar / Myket purchase | Learner | `resolveAuthenticatedUser` with `explicitUserId: body.userId` (`401`/`403`); cross-user replay -> `409` | `test:security` (2, 3, 5, 11) | Preserved intact for Bazaar/Myket IAP flows. |
++-| `POST` | `/api/v1/payments/create` | Create pending PSP payment order | Learner (Rate Limited) | Bearer auth; server-side SKU price; SSRF-safe HTTPS Zarinpal/Zibal adapter; validated `callbackUrl`; order TTL (`PAYMENT_ORDER_TTL_MINUTES`); rate limited | `test:security` (2, 13, 17, 18) | Sandbox when `PAYMENT_GATEWAY_SANDBOX="true"`; live requires `PAYMENT_GATEWAY_MERCHANT_ID`. |
+++| `POST` | `/api/v1/payments/create` | Create pending PSP payment order | Learner (Rate Limited) | Bearer auth; durable `initializing` order persisted before contacting PSP; server-side SKU price; provider-host allowlisted HTTPS Zarinpal/Zibal adapter; validated `callbackUrl`; provider authority persisted before checkout response; rate limited | `test:security` (2, 13, 17, 18) | If the PSP accepted but authority persistence fails, order remains `initializing`; a provider callback must verify authority and reconcile it. Callback is IP-rate-limited (per instance). Sandbox when `PAYMENT_GATEWAY_SANDBOX="true"`. |
++ | `GET` | `/api/v1/payments/sandbox-checkout` | Sandbox checkout notice | Public (Sandbox info) | Informational JSON only (`sandbox: true`, `entitlementsGranted: false`); **never grants entitlements** | `test:security` (17) | Strictly sandbox-only. |
++-| `GET` | `/api/v1/payments/callback` | Browser / deep-link PSP callback | Gateway Callback | Verifies order & authority, handles `Status=NOK`/`cancelled`, expires TTL (`410`), atomic `claimPendingPaymentOrderStatus`, grants live entitlements (sandbox **never** grants), redirects safely to `codeland://` / same-origin | `test:security` (17) | Live orders verify against merchant PSP API before unlocking. |
++-| `POST` | `/api/v1/payments/webhook` | Signed PSP webhook reconciliation | Signed HMAC Webhook | Fail-closed `501` if `PAYMENT_WEBHOOK_SECRET` unset; raw-body HMAC-SHA256 `X-Payment-Signature`; TTL check; atomic claim + replay protection; sandbox **never** grants entitlements | `test:security` (17) | Configure `PAYMENT_WEBHOOK_SECRET` if using server-to-server webhook relay. |
++-| `GET` | `/api/v1/payments/:orderId` | Poll payment order status | Learner | Requires Bearer + order ownership (`401`/`403`); auto-expires stale pending orders (`PAYMENT_ORDER_TTL_MINUTES`) | `test:security` (17) | Returns `expired` & `ttlMinutes`. |
++-| `POST` | `/api/v1/payments/verify` | Verify PSP order & grant live SKU | Learner (Rate Limited) | Bearer + ownership (`403`) + authority match + TTL expiration (`410`) + atomic `claimPendingPaymentOrderStatus` (`409` concurrent lock); rate limited (`429`); sandbox **never** grants production SKUs | `test:security` (2, 13, 17, 18) | Never fakes real merchant verification; fails closed if live merchant unconfigured. |
+++| `GET` | `/api/v1/payments/callback` | Browser / deep-link PSP callback | Gateway Callback | Verifies provider authority and amount before finalization; can reconcile durable `initializing` orders after transient authority-write failure; handles cancellations and TTL; commits payment status + user entitlement in one PostgreSQL transaction; redirects only to validated `codeland://` / same-origin | `test:security` (17) | PSP callback URL must be configured and reachable; per-instance callback limiter is not a global Cloud Run limit. |
+++| `POST` | `/api/v1/payments/webhook` | Signed PSP webhook reconciliation | Signed HMAC Webhook | Fail-closed `501` if `PAYMENT_WEBHOOK_SECRET` unset; raw-body HMAC-SHA256 `X-Payment-Signature`; can reconcile initializing orders; verifies with PSP API; payment status + entitlements commit atomically; sandbox **never** grants entitlements | `test:security` (17) | A provider/relay must actually be configured to deliver signed webhooks; do not assume Zarinpal/Zibal send this app-specific HMAC format natively; webhook is IP-rate-limited per instance. |
+++| `GET` | `/api/v1/payments/:orderId` | Poll payment order status | Learner | Requires Bearer + order ownership (`401`/`403`); auto-expires stale pending/initializing orders (`PAYMENT_ORDER_TTL_MINUTES`) | `test:security` (17) | Returns `expired` & `ttlMinutes`. |
+++| `POST` | `/api/v1/payments/verify` | Verify PSP order & grant live SKU | Learner (Rate Limited) | Bearer + ownership (`403`) + authority match + TTL expiration (`410`) + atomic order/user entitlement transaction (`409` concurrent claim); rejects `initializing` orders until callback reconciliation; rate limited (`429`); sandbox **never** grants production SKUs | `test:security` (2, 13, 17, 18) | Never fakes real merchant verification; fails closed if live merchant unconfigured. |
++ | `POST` | `/api/v1/admin/levels` | Create curriculum level | Admin | `requireAdminAuth` | `test:security` (1, 7, 8) | None |
++ | `PUT` | `/api/v1/admin/levels/:levelId` | Update curriculum level | Admin | `requireAdminAuth` | `test:security` (1, 7, 8) | None |
++ | `DELETE` | `/api/v1/admin/levels/:levelId` | Delete level (min 1 per region) | Admin | `requireAdminAuth` | `test:security` (1, 7, 8) | None |
++ | `POST` | `/api/v1/admin/daily-tips` | Add new daily coding tip | Admin | `requireAdminAuth` | `test:security` (1, 7, 8) | None |
+++| `GET` | `/api/v1/backend/download.zip` (and `/codeland-backend-phase1.zip`) | Optional historical backend source archive | Admin | `requireAdminAuth`; reads only `server/private/exports/`, never Vite `public/` | Route inspection | Returns 404 if private archive is not provisioned; do not copy source ZIPs into `public/`. |
++ | `GET` | `/api/v1/kotlin-kit` | Generate Android Retrofit/model kit | Public | None (includes `CodeLandKeystoreTokenStore.kt`, `gradle/libs.versions.toml`, `CodeLandApiService.kt`) | `server.ts` & UI | None |
++ | `GET` | `/codeland-android-kotlin-ui.*` | Download Android Jetpack Compose UI | Public | None | Live download check | Includes Keystore + `bindRecovery` VM updates. |
++-| `GET` | `/codeland-modified-review-package.zip` & `/codeland-android-review-package.zip` | Download review ZIP packages | Public | None | Live download check | Added for pre-deploy code review. |
++ | `GET` | `/api/v1/analytics/status` | Matomo config status | Public | Booleans/siteId only; no auth tokens exposed | `server.ts` | None |
++ | `POST` | `/api/v1/analytics/track` | Forward telemetry event to Matomo | Optional Auth (Anonymous OK) | Validates non-empty string `body.userId`; rejects unauthenticated `body.userId` (`401`) or mismatched Bearer `userId` (`403`); anonymous when omitted | `test:security` (14) | Fixed; preserves anonymous telemetry. |
++ | `GET` | `/api/v1/learning/path` | Ordered learning path + user status | Public (omitted) / Learner (`?userId=`) | `allowAnonymous` when omitted; strict Bearer + `explicitUserId` check (`401`/`403`) when `?userId=` passed | `test:security` (2, 6) | None |
++@@ -76,12 +74,41 @@
++ | `POST` | `/api/v1/learning/mistakes/:mistakeId/repair` | Repair mistake & restore heart | Learner | `resolveAuthenticatedUser` with `explicitUserId: body.userId` (`401`/`403`) | `test:security` (2) | None |
++ | `POST` | `/api/v1/learning/srs/:conceptId/review` | Submit spaced-repetition check | Learner | `resolveAuthenticatedUser` with `explicitUserId: body.userId` (`401`/`403`) | `test:security` (2) | None |
++ | `PATCH` | `/api/v1/learning/goals` | Update daily XP goal / freeze / heart | Learner | `resolveAuthenticatedUser` with `explicitUserId: body.userId` (`401`/`403`); strips `securityMeta` | `test:security` (2) | None |
++-| `GET` | `/api/v1/learning/export` | Plaintext curriculum + engine export | Public | None (curriculum + non-secret `server/db.ts` source) | `server.ts` | None |
+++| `GET` | `/api/v1/learning/export` | Plaintext curriculum + engine export | Public | Curriculum/learning docs only; backend implementation source is not included | `server.ts` | None |
++ 
++ ---
++ 
++ ## 3. External Operational Dependencies Before Production Cutover
++-All 8 code-level security & payment lifecycle items are implemented and verified in automated tests. Only external runtime configuration / client release steps remain:
++-1. **Android Studio Compilation:** Build `codeland-android-review-package.zip` in Android Studio / Gradle (container environment provides Node.js/Vite only, no Android SDK/Gradle). Static contract parity with backend DTOs is verified.
++-2. **Legacy `deviceId`-Only Cutover:** Deploy backend initially with `CODELAND_GUEST_RECOVERY_POLICY="compatible"` while existing APK users upgrade to the Keystore-enabled build (`bindGuestRecovery`), then switch Cloud Run env to `CODELAND_GUEST_RECOVERY_POLICY="strict"`.
++-3. **Cloud Run Production Secrets:** Set `CODELAND_ADMIN_API_KEY`, `CODELAND_ADMIN_SESSION_SECRET` (and optionally `CODELAND_ADMIN_SESSION_SECRET_PREVIOUS` during key rotation), and for live Zarinpal/Zibal payments configure `PAYMENT_GATEWAY_SANDBOX="false"`, `PAYMENT_GATEWAY_PROVIDER`, `PAYMENT_GATEWAY_MERCHANT_ID`, `PAYMENT_GATEWAY_BASE_URL`, and optionally `PAYMENT_WEBHOOK_SECRET`.
+++The reviewed source contains the code-level security and payment lifecycle changes, but production cutover is **not yet approved**. These operations remain:
+++1. **Android Studio Compilation:** Merge the supplied Android source with the full app Gradle/DI project and compile in Android Studio. This uploaded Android ZIP does not contain `app/build.gradle.kts`, root Gradle files, wrapper, or the complete Hilt provider graph; see `ANDROID_GRADLE_INTEGRATION.md`. The provided `@Named("CodeLand")` client/Retrofit providers must be merged without duplicating existing bindings.
+++2. **Required database migration 0002:** Before the new backend revision starts, run `server/migrations/0002_admin_session_revocations.sql` against `cloud_sql_production_database` using the privileged migration account. It creates the shared admin-session revocation table and grants SELECT/INSERT/UPDATE/DELETE to `ai_studio_app_user`. The runtime startup check intentionally fails until the table and grants exist. The supplied `npm run db:migrate:admin-sessions` is dry-run by default; `--apply` is a production DDL operation and requires explicit approval.
+++3. **Legacy `deviceId`-Only Cutover:** Initially keep `CODELAND_GUEST_RECOVERY_POLICY="compatible"` while existing APK users upgrade to the Keystore-enabled build (`bindGuestRecovery`). Legacy unbound guests remain recoverable using deviceId alone during this bridge. Switch to `strict` only after telemetry confirms active guests have bound recovery tokens and the updated APK is released.
+++4. **Cloud Run Production Secrets:** Set `CODELAND_ADMIN_API_KEY`, `CODELAND_ADMIN_SESSION_SECRET` (and optionally `CODELAND_ADMIN_SESSION_SECRET_PREVIOUS` during rotation). For live Zarinpal/Zibal payments, only after merchant validation configure `PAYMENT_GATEWAY_SANDBOX="false"`, select `gateway` (`zarinpal` or `zibal`) in the create-payment request, and set `PAYMENT_GATEWAY_MERCHANT_ID`, `PAYMENT_GATEWAY_BASE_URL`, and `PAYMENT_WEBHOOK_SECRET` only when a trusted HMAC webhook relay is configured.
+++5. **Live gateway validation:** Test with the actual merchant account and provider sandbox/live environment. The automated test harness stubs the PSP responses; it does not prove a real merchant integration works end-to-end.
+++6. **Production artifact hygiene:** Ensure the deployed build context contains no temporary source/review ZIPs in `public/`; Vite prebuild guard rejects known sensitive artifact names.
+++
+++## Independent Review Additions (2026-12-06)
+++
+++**Important verification timing:** the historical `db:verify-prod` PASS quoted in the earlier Gemini-generated report predates migration `0002`. This corrected source adds `admin_session_revocations` as a required table and requires the `ai_studio_app_user` CRUD grants. Therefore, a fresh full `npm run db:verify-prod` is expected to fail until migration 0002 has been explicitly applied. Do not interpret the earlier schema-v5 PASS as evidence that migration 0002 is already present.
+++
+++- Added `admin_session_revocations` as a new required shared table so administrator logout revocation works across Cloud Run instances. Migration 0002 now also grants the existing runtime role `ai_studio_app_user` the minimum CRUD permissions required. Apply `server/migrations/0002_admin_session_revocations.sql` before deploying this backend; `npm run db:migrate:admin-sessions` is dry-run by default, and `--apply` is deliberately explicit. Production database was not changed during this review.
+++- Payment creation now persists an `initializing` order before contacting the PSP. If provider authority persistence fails after PSP initialization, the provider callback can recover the same order after independently verifying the authority. Payment status and entitlement writes run in one PostgreSQL transaction.
+++- Zarinpal checkout now redirects to the documented payment-page host (`www.zarinpal.com` for live) rather than the REST API hostname. Server-side PSP requests now enforce an exact provider hostname allowlist (Zarinpal API/sandbox hosts or `gateway.zibal.ir`), not merely HTTPS/public-IP checks.
+++- The historical source archive path is outside `public/`, and Vite prebuild checks reject known confidential artifacts under `public/`.
+++
+++
+++## 4. Independent Review: Remaining Operational Limitations
+++
+++### Per-instance rate limiting
+++The current `server/rateLimit.ts` limiter stores counters in a process-local JavaScript `Map`. It limits requests reaching each Node.js instance, but counters are **not shared across Cloud Run instances** and reset when an instance restarts. Treat these limits as a useful per-instance safeguard, not a global brute-force control. Before public production exposure, configure an edge/WAF rate limit (for example, Cloud Armor where the service is fronted by a supported load balancer) or replace the store with a shared distributed limiter. The repository does not contain Cloud Armor or other edge configuration.
+++
+++### Payment provider boundaries
+++- Zarinpal and Zibal REST calls are restricted to provider-specific HTTPS hostnames to prevent arbitrary outbound URLs. The customer checkout redirect is a separate URL from the API host.
+++- `POST /api/v1/payments/webhook` uses this application's raw-body HMAC-SHA256 contract. It is not proof that Zarinpal or Zibal natively send this exact signature format. Enable it only when a trusted relay is configured to sign the provider event using `PAYMENT_WEBHOOK_SECRET`; the normal provider redirect callback still independently verifies the transaction with the provider API.
+++- No real merchant transaction has been performed as part of this review. Keep `PAYMENT_GATEWAY_SANDBOX="true"` until merchant credentials, provider dashboard callback settings, amounts/currency, and sandbox round-trip have been tested.
+++
+++### Android migration detail
+++The new Android package uses `CodeLandKeystoreTokenStore` for bearer and recovery secrets. It does not contain the original app's `RemoteSessionStore` implementation or app-level device-ID wiring. When merging, keep the existing persisted `deviceId` exactly stable; the backend's `compatible` bridge lets an unbound legacy guest resume by that existing device ID, then the new client can bind and persist its recovery token. Do not generate a fresh device ID during the migration. The old encrypted bearer token store is not directly imported by the new store; bootstrap obtains a fresh bearer from the compatible session endpoint, provided it sends the same device ID.
+++
+++### Database migration gate
+++The backend startup check requires migration `0002_admin_session_revocations.sql` and the CRUD grants for `ai_studio_app_user`. The migration is additive, but applying it changes production schema and requires explicit approval, a verified backup/change window, and the correct privileged migration account. It has **not** been run.
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/INDEPENDENT_REVIEW_REPORT.md /mnt/data/codeland_review_work/backend/INDEPENDENT_REVIEW_REPORT.md
+--- /mnt/data/codeland_review_work/backend_original/INDEPENDENT_REVIEW_REPORT.md	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/INDEPENDENT_REVIEW_REPORT.md	2026-12-06 11:56:44.971039627 +0000
+@@ -0,0 +1,47 @@
++# CodeLand Independent Review & Fix Report
++
++Date: 2026-12-06
++
++## Scope
++
++Reviewed the two uploaded archives: the Gemini backend/React review package and the Android Keystore/recovery review package. Changes were made only to extracted working copies in this review environment. No access to the user's local filesystem or source files omitted from the archives was assumed.
++
++## Backend corrections made
++
++1. Corrected the Zarinpal browser redirect to the payment-page host (`www.zarinpal.com/pg/StartPay/{authority}` for live, sandbox host for sandbox). The REST request/verify URL remains separate.
++2. Restricted outbound PSP API URLs to exact provider HTTPS hosts: Zarinpal API/sandbox hosts or `gateway.zibal.ir`; arbitrary custom hosts, credentials, query strings, fragments and non-standard ports are rejected to reduce SSRF risk.
++3. Persisted a durable `initializing` payment order before calling the PSP. If provider initialization succeeds but storing its authority fails, the same order remains recoverable through a callback/webhook that independently verifies the authority with the provider.
++4. Made live payment finalization atomic: payment-order claim, user entitlement update and final `verified` status commit in one PostgreSQL transaction. If entitlement persistence fails, the transaction rolls back and the order is retryable.
++5. Moved administrator-session revocation from process-local memory to a shared PostgreSQL table so Cloud Run instances observe logout revocations.
++6. Added additive migration `0002_admin_session_revocations.sql`, including SELECT/INSERT/UPDATE/DELETE grants for runtime role `ai_studio_app_user`, plus a runtime privilege/readiness check and migration audit.
++7. Removed temporary public review ZIP endpoints, protected the optional historical backend archive, moved it outside the Vite public tree, and ensured the public learning export contains curriculum/docs only—not backend implementation source.
++8. Added/updated the build-time public artifact guard to reject `.env`, private source/review ZIPs, database dumps, SQL backups and key/credential artifacts under `public/` (only the explicitly approved Android UI starter archive is allowlisted).
++9. Added a negative security test for arbitrary public HTTPS gateway host configuration.
++10. Corrected login and payment-verify rate-limit keys so callers cannot bypass limits by varying emails/order IDs; added per-instance IP limits to callback and webhook routes. Updated endpoint/audit documentation with deployment gates, provider callback boundaries, Android migration requirements and the per-instance rate-limit limitation.
++
++## Android corrections and limits
++
++The Android archive contains Keystore-backed bearer/recovery token storage, API DTOs/service, guest migration flow and a Hilt Retrofit/OkHttp wiring module. I qualified the provided providers with `@Named("CodeLand")` to reduce collisions with other generic app network providers.
++
++The archive is not the complete Android project: it does not include the root Gradle project, wrapper, `app/build.gradle.kts`, original application `RemoteSessionStore`, or complete DI graph. Consequently, I cannot compile an APK or guarantee there is no duplicate binding after merging. The Android integration notes now explicitly require preserving the exact existing installation `deviceId`; the new Keystore store does not import the old bearer-token encrypted preferences automatically, so the bootstrap process must use the same old device ID to resume the existing guest during the temporary compatible-recovery period and bind the new token.
++
++## Remaining limitations / production gates
++
++- `CODELAND_GUEST_RECOVERY_POLICY=compatible` deliberately still allows legacy, unbound guest accounts to resume using only their old `deviceId`. This is a temporary migration bridge, not fully secure recovery. Keep it until the updated Android app has bound recovery tokens for active accounts; move to `strict` only after measuring migration completion.
++- The rate limiter in `server/rateLimit.ts` uses an in-process `Map`; it is per-instance and is not a shared Cloud Run-wide limit. Login now uses an IP-wide key (not email-specific only), payment verify uses caller IP + a hash of the bearer token (not a caller-controlled order ID), and callbacks/webhooks also have per-instance IP limits. Configure an edge/WAF rate policy (e.g. Cloud Armor with a supported load balancer) or a distributed counter store before relying on global brute-force protection. No edge configuration is included.
++- The payment webhook HMAC is an app-specific raw-body HMAC format. Do not assume Zarinpal/Zibal send this exact header natively; enable it only behind a trusted relay that signs payloads using `PAYMENT_WEBHOOK_SECRET`. Provider redirect callbacks independently verify with provider APIs.
++- No real merchant checkout or settlement was performed. Keep `PAYMENT_GATEWAY_SANDBOX=true` and `IAP_SANDBOX=true` until each provider's merchant credentials and end-to-end sandbox/live verification have been separately tested.
++- The database migration `0002_admin_session_revocations.sql` has not been applied. The corrected backend requires it and the runtime role grants before startup will report the schema ready. Applying it is a production DDL change and needs a backup/change window and explicit approval.
++- No production DB write, migration, Cloud Run deployment, secret change or environment change was performed.
++
++## Verification performed in this review environment
++
++- TypeScript/TSX parser pass: **43 files, zero syntax diagnostics**. This verifies syntax only, not type correctness.
++- Public-artifact guard: **PASS** (`node scripts/check-public-artifacts.mjs`).
++- ZIP integrity: both final archives were re-tested using `unzip -t`.
++- Dependencies were not available in the review workspace; a fresh semantic `npm run lint`, Vite production build, and runtime security test execution could not be completed after independent edits. Gemini's earlier reported test/build passes predate these independent changes and are not represented as a fresh pass here.
++- Android Gradle/SDK and complete project files were not included; no Gradle/APK build is claimed.
++
++## Deployment decision
++
++**Not approved for immediate production deployment.** First merge/build the Android integration in the complete app, apply migration 0002 only after explicit approval and a backup, configure secrets carefully, add shared/edge rate limiting, and validate actual PSP merchant transactions. Then deploy to the existing Cloud Run service with rollback to the prior revision available. Follow `DEPLOYMENT_PREREQUISITES.md`.
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/SECURITY_TEST_REPORT.md /mnt/data/codeland_review_work/backend/SECURITY_TEST_REPORT.md
+--- /mnt/data/codeland_review_work/backend_original/SECURITY_TEST_REPORT.md	2026-12-06 11:07:58.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/SECURITY_TEST_REPORT.md	2026-12-06 11:57:55.518857989 +0000
+@@ -145,3 +145,39 @@
+ ```
+ Exit code: `0`
+ (Note: Android Kotlin/Compose files live in `codeland-android-review-package.zip` and were verified statically against backend DTOs; this Node/Vite container does not bundle Android SDK/Gradle.)
++
++
++---
++
++## Independent Review Corrections (2026-12-06)
++
++The following corrections were applied to the extracted source after inspecting the uploaded Gemini package:
++
++1. Corrected the Zarinpal customer redirect to the payment-page host (`https://www.zarinpal.com/pg/StartPay/{authority}` for live, sandbox payment host for sandbox). The REST request/verify URL remains separate.
++2. Restricted server-side payment requests to exact provider HTTPS hosts (Zarinpal API/sandbox hosts or `gateway.zibal.ir`); arbitrary public HTTPS hosts, embedded credentials, custom ports, query strings and fragments are rejected. Added a negative SSRF-host test.
++3. Persisted durable `initializing` orders before contacting the payment provider. If storing the provider authority fails after an accepted request, the existing order can be reconciled by a callback/webhook only after independent provider verification.
++4. Made live payment finalization atomic: payment-order claim, entitlement update and final `verified` status commit in one PostgreSQL transaction. Entitlement persistence failure rolls back the status claim so a retry is possible.
++5. Moved administrator-session revocation into PostgreSQL so all Cloud Run instances observe logout. Added migration `0002_admin_session_revocations.sql`, including the runtime role's SELECT/INSERT/UPDATE/DELETE grants and a startup privilege check.
++6. Removed public temporary review-package downloads, moved the optional historical backend archive outside the Vite public tree behind administrator authentication, removed backend implementation source from the learning export, and added a build-time public artifact guard.
++7. Improved rate-limit keys so changing login email addresses or payment order IDs cannot bypass the local limiter; added IP rate limiting for payment callbacks and webhooks.
++8. Qualified Android Hilt Retrofit/OkHttp/API providers with `@Named("CodeLand")` to reduce collisions with other application-wide network bindings.
++
++### Verification status for this independently corrected package
++
++- TypeScript/TSX parser pass: **43 files, zero syntax diagnostics**. This confirms parse/syntax validity only; it is not a semantic TypeScript type-check.
++- `node scripts/check-public-artifacts.mjs`: **PASS**.
++- ZIP archives: final backend and Android archives passed `unzip -t`.
++- The uploaded source archives contain no `node_modules`; dependency installation was unavailable/timed out in this review environment. Therefore `npm run lint`, `npm run build`, `npm run test:security` and `npm run test:auth` were **not freshly rerun after these independent edits**. Gemini's prior reported PASS results predate these corrections and must not be treated as fresh verification of this final package.
++- The Android package lacks the full Gradle project, wrapper, `app/build.gradle.kts` and original app DI graph. No Gradle build or APK build is claimed.
++- No production database migration, production data write, secret/environment change or Cloud Run deployment was performed.
++
++### Remaining production gates
++
++- Migration `0002_admin_session_revocations.sql` must be applied with explicit approval and a verified backup/change window before deploying this backend. The corrected runtime startup check requires the table and grants; the migration has **not** been run.
++- Keep `CODELAND_GUEST_RECOVERY_POLICY=compatible` while the updated Android app migrates existing guests. Legacy guests not yet bound can still be recovered using the old stable `deviceId`; do not switch to `strict` until active users have bound recovery tokens and the updated APK is released. Preserve each installation's existing device ID during Android integration.
++- The backend rate limiter uses a process-local JavaScript `Map`. It is per-instance and not a global Cloud Run limit. Configure an edge/WAF policy (e.g. Cloud Armor with a supported load balancer) or a distributed counter store before relying on global brute-force protection. No edge configuration is included.
++- The webhook HMAC is an application-specific raw-body HMAC contract. Do not assume Zarinpal/Zibal send it natively; enable it only behind a trusted relay that signs requests using `PAYMENT_WEBHOOK_SECRET`. Provider redirects independently verify with the provider APIs.
++- No real merchant transaction was performed. Keep `PAYMENT_GATEWAY_SANDBOX=true` and `IAP_SANDBOX=true` until merchant credentials, provider dashboard settings and sandbox round-trip tests have been confirmed.
++- Android source must be merged into the complete Android project without duplicating existing Retrofit/Hilt bindings and must pass Gradle build/device tests. The new Keystore store does not automatically import the old encrypted bearer preference; bootstrap must use the existing stable device ID to resume the guest and bind a new recovery secret during the compatible migration period.
++
++**Deployment decision: not approved yet.** See `DEPLOYMENT_PREREQUISITES.md` for the required order.
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/package.json /mnt/data/codeland_review_work/backend/package.json
+--- /mnt/data/codeland_review_work/backend_original/package.json	2026-12-06 11:07:58.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/package.json	2026-12-06 11:45:11.438484669 +0000
+@@ -6,7 +6,7 @@
+   "scripts": {
+     "dev": "tsx server.ts",
+     "start": "NODE_ENV=production node server.ts",
+-    "build": "vite build",
++    "build": "node scripts/check-public-artifacts.mjs && vite build",
+     "preview": "vite preview",
+     "clean": "rm -rf dist server.js",
+     "lint": "tsc --noEmit",
+@@ -16,7 +16,8 @@
+     "db:verify-prod": "tsx server/scripts/verifyProductionPersistence.ts",
+     "db:export-remote": "tsx server/scripts/exportCloudRunSnapshot.ts",
+     "test:auth": "tsx server/scripts/verifyAuthTokenRotation.ts",
+-    "test:security": "tsx server/scripts/verifyBackendSecurity.ts"
++    "test:security": "tsx server/scripts/verifyBackendSecurity.ts",
++    "db:migrate:admin-sessions": "tsx server/scripts/applyAdminSessionMigration.ts"
+   },
+   "dependencies": {
+     "@google/genai": "^2.4.0",
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/scripts/check-public-artifacts.mjs /mnt/data/codeland_review_work/backend/scripts/check-public-artifacts.mjs
+--- /mnt/data/codeland_review_work/backend_original/scripts/check-public-artifacts.mjs	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/scripts/check-public-artifacts.mjs	2026-12-06 11:51:39.159753070 +0000
+@@ -0,0 +1,55 @@
++import fs from 'node:fs';
++import path from 'node:path';
++
++const publicDir = path.resolve(process.cwd(), 'public');
++// The only archive intentionally shipped publicly is the standalone Android
++// UI starter kit. Full application/backend source archives must live outside
++// the Vite public tree and be served only by an authenticated route if needed.
++const allowedPublicArchives = new Set(['codeland-android-kotlin-ui.zip']);
++const blockedExtensions = new Set(['.pem', '.key', '.p12', '.pfx', '.keystore', '.jks', '.sqlite', '.db', '.dump']);
++const blockedExactNames = new Set([
++  'codeland-backend-phase1.zip',
++  'codeland-modified-review-package.zip',
++  'codeland-android-review-package.zip',
++  'codeland-backend-security-source.zip',
++  'codeland-android-auth-source.zip',
++  'codeland-backend-secure-patched.zip',
++  'codeland-android-secure-patched.zip',
++]);
++const blockedNamePatterns = [
++  /^\.env(?:\..*)?$/i,
++  /(?:review|source|security|credential|secret|backup|database|backend).*\.zip$/i,
++  /.*\.(?:sql|bak|backup)$/i,
++];
++
++const findings = [];
++function scan(directory) {
++  if (!fs.existsSync(directory)) return;
++  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
++    const fullPath = path.join(directory, entry.name);
++    if (entry.isDirectory()) {
++      scan(fullPath);
++      continue;
++    }
++
++    const name = entry.name.toLowerCase();
++    const extension = path.extname(name);
++    const isAllowedArchive = allowedPublicArchives.has(name);
++    const blocked =
++      blockedExactNames.has(name) ||
++      blockedExtensions.has(extension) ||
++      blockedNamePatterns.some((pattern) => pattern.test(name)) ||
++      (extension === '.zip' && !isAllowedArchive);
++
++    if (blocked) findings.push(path.relative(publicDir, fullPath));
++  }
++}
++
++scan(publicDir);
++if (findings.length) {
++  console.error('[public-artifact-check] Refusing build: private source, credential, database, or backup artifacts exist under public/:');
++  for (const file of findings) console.error(` - ${file}`);
++  console.error('[public-artifact-check] Move private files outside public/. Only codeland-android-kotlin-ui.zip is allowlisted as a public archive.');
++  process.exit(1);
++}
++console.log('[public-artifact-check] PASS: no blocked source/credential/database/backup artifacts found under public/.');
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/server/migrations/0002_admin_session_revocations.sql /mnt/data/codeland_review_work/backend/server/migrations/0002_admin_session_revocations.sql
+--- /mnt/data/codeland_review_work/backend_original/server/migrations/0002_admin_session_revocations.sql	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/server/migrations/0002_admin_session_revocations.sql	2026-12-06 11:49:14.803663576 +0000
+@@ -0,0 +1,13 @@
++-- CodeLand security migration 0002: shared administrator session revocation.
++-- Additive only. Run explicitly before deploying code that requires this table.
++CREATE TABLE IF NOT EXISTS admin_session_revocations (
++  jti text PRIMARY KEY,
++  expires_at timestamptz NOT NULL,
++  revoked_at timestamptz NOT NULL DEFAULT now()
++);
++
++CREATE INDEX IF NOT EXISTS admin_session_revocations_expires_at_idx
++  ON admin_session_revocations (expires_at);
++
++-- Runtime API role needs CRUD access for shared revocation checks and logout writes.
++GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE admin_session_revocations TO ai_studio_app_user;
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/server/scripts/applyAdminSessionMigration.ts /mnt/data/codeland_review_work/backend/server/scripts/applyAdminSessionMigration.ts
+--- /mnt/data/codeland_review_work/backend_original/server/scripts/applyAdminSessionMigration.ts	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/server/scripts/applyAdminSessionMigration.ts	2026-12-06 11:36:35.781395624 +0000
+@@ -0,0 +1,89 @@
++import fs from 'node:fs';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import dotenv from 'dotenv';
++import { Pool } from 'pg';
++const PRODUCTION_DATABASE_NAME = 'cloud_sql_production_database';
++function resolveTargetDatabase(): string {
++  const configured = (process.env.CODELAND_TARGET_DB || PRODUCTION_DATABASE_NAME).trim();
++  return configured || PRODUCTION_DATABASE_NAME;
++}
++
++dotenv.config();
++
++const __filename = fileURLToPath(import.meta.url);
++const __dirname = path.dirname(__filename);
++const migrationPath = path.resolve(__dirname, '..', 'migrations', '0002_admin_session_revocations.sql');
++
++function requiredEnv(name: string): string {
++  const value = (process.env[name] || '').trim();
++  if (!value) throw new Error(`Missing ${name}; this migration requires an explicitly configured privileged database account.`);
++  return value;
++}
++
++function assertAdditiveSql(sqlText: string): void {
++  const forbidden = [/\bDROP\s+TABLE\b/i, /\bDROP\s+COLUMN\b/i, /\bTRUNCATE\b/i, /\bDELETE\s+FROM\b/i];
++  if (forbidden.some((pattern) => pattern.test(sqlText))) {
++    throw new Error('Migration refused: SQL contains a destructive statement.');
++  }
++}
++
++async function main(): Promise<void> {
++  const apply = process.argv.includes('--apply');
++  const targetDatabase = resolveTargetDatabase();
++  if (targetDatabase !== PRODUCTION_DATABASE_NAME) {
++    throw new Error(`Refusing admin-session migration: target is ${targetDatabase}; expected ${PRODUCTION_DATABASE_NAME}.`);
++  }
++  if (!fs.existsSync(migrationPath)) throw new Error(`Migration SQL not found: ${migrationPath}`);
++  const sqlText = fs.readFileSync(migrationPath, 'utf8');
++  assertAdditiveSql(sqlText);
++
++  if (!apply) {
++    console.log(`[dry-run] Target database: ${targetDatabase}`);
++    console.log(`[dry-run] SQL file: ${migrationPath}`);
++    console.log('[dry-run] No database connection or writes were performed. To apply, run: npm run db:migrate:admin-sessions -- --apply');
++    return;
++  }
++
++  const host = requiredEnv('SQL_HOST');
++  const user = requiredEnv('SQL_ADMIN_USER');
++  const password = requiredEnv('SQL_ADMIN_PASSWORD');
++  const portRaw = (process.env.SQL_PORT || '').trim();
++  const port = portRaw ? Number(portRaw) : undefined;
++  if (port !== undefined && !Number.isInteger(port)) throw new Error('SQL_PORT must be an integer.');
++  const ssl = (process.env.SQL_SSL || '').trim().toLowerCase() === 'true'
++    ? { rejectUnauthorized: (process.env.SQL_SSL_REJECT_UNAUTHORIZED || 'true').trim().toLowerCase() !== 'false' }
++    : undefined;
++
++  const pool = new Pool({ host, user, password, database: targetDatabase, port, ssl, max: 1, connectionTimeoutMillis: 15000 });
++  const client = await pool.connect();
++  try {
++    const identity = await client.query<{ database_name: string; current_user: string; can_create: boolean }>(
++      `SELECT current_database() AS database_name, current_user AS current_user,
++       has_schema_privilege(current_user, 'public', 'CREATE') AS can_create`
++    );
++    const row = identity.rows[0];
++    if (row?.database_name !== PRODUCTION_DATABASE_NAME) {
++      throw new Error(`Database identity check failed: connected to ${row?.database_name ?? 'unknown'}.`);
++    }
++    if (row?.current_user !== user || !row.can_create) {
++      throw new Error('Migration account identity/CREATE privilege check failed. No SQL was applied.');
++    }
++
++    await client.query('BEGIN');
++    await client.query(sqlText);
++    await client.query('COMMIT');
++    console.log(`Applied additive admin-session revocation migration to ${row.database_name} as ${row.current_user}.`);
++  } catch (error) {
++    await client.query('ROLLBACK').catch(() => undefined);
++    throw error;
++  } finally {
++    client.release();
++    await pool.end();
++  }
++}
++
++main().catch((error) => {
++  console.error('[admin-session-migration] Failed:', error instanceof Error ? error.message : error);
++  process.exitCode = 1;
++});
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/server/scripts/verifyBackendSecurity.ts /mnt/data/codeland_review_work/backend/server/scripts/verifyBackendSecurity.ts
+--- /mnt/data/codeland_review_work/backend_original/server/scripts/verifyBackendSecurity.ts	2026-12-06 11:07:58.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/server/scripts/verifyBackendSecurity.ts	2026-12-06 11:57:10.255147920 +0000
+@@ -6,6 +6,7 @@
+ import type { db } from '../../src/db/index.ts';
+ import {
+   appConfig,
++  adminSessionRevocations,
+   authTokens,
+   dailyChallenges,
+   dailyTips,
+@@ -135,6 +136,9 @@
+ 
+   const userRows = new Map<string, UserRow>();
+   const tokenRows = new Map<string, AuthTokenRow>();
++  const adminRevocationRows = new Map<string, typeof adminSessionRevocations.$inferSelect>();
++  let failNextUserUpsert = false;
++  let failNextPaymentOrderUpdate = false;
+   const completedLevelsRows: Array<{ userId: string; levelId: string; orderIndex: number; completedAt: Date }> = [];
+   const unlockedRegionsRows: Array<{ userId: string; regionId: string; orderIndex: number; unlockedAt: Date }> = [];
+   const badgeRows: Array<{ userId: string; badgeId: string; orderIndex: number; unlockedAt: Date }> = [];
+@@ -188,6 +192,16 @@
+           if (qSql.includes('"payment_orders"."order_id" = $1')) return row.orderId === params[0];
+           if (qSql.includes('"payment_orders"."authority" = $1')) return row.authority === params[0];
+           if (qSql.includes('"payment_orders"."user_id" = $1')) return row.userId === params[0];
++          if (qSql.includes('"admin_session_revocations".')) {
++            const jtiMatch = qSql.match(/"admin_session_revocations"\."jti" = \$(\d+)/);
++            if (jtiMatch && row.jti !== params[Number(jtiMatch[1]) - 1]) return false;
++            const expiryMatch = qSql.match(/"admin_session_revocations"\."expires_at" > \$(\d+)/);
++            if (expiryMatch) {
++              const cutoff = new Date(String(params[Number(expiryMatch[1]) - 1])).getTime();
++              const expiry = new Date(String(row.expiresAt)).getTime();
++              if (!(Number.isFinite(expiry) && expiry > cutoff)) return false;
++            }
++          }
+           if (qSql.includes('"shares"."user_id" = $1')) return row.userId === params[0];
+           if (qSql.includes('"app_config"."id" = $1')) return row.id === params[0];
+           return true;
+@@ -264,6 +278,9 @@
+               return makeQueryResult(Array.from(paymentOrderRows.values()).reverse());
+             }
+             if (table === shares) return makeQueryResult([...shareRows].reverse());
++            if (table === adminSessionRevocations) {
++              return makeQueryResult(Array.from(adminRevocationRows.values()));
++            }
+             if (table === authTokens) {
+               return {
+                 where(whereSql?: SQL) {
+@@ -314,7 +331,18 @@
+                 }
+                 return;
+               }
++              if (table === adminSessionRevocations) {
++                for (const row of list) {
++                  const revocation = row as unknown as typeof adminSessionRevocations.$inferSelect;
++                  adminRevocationRows.set(revocation.jti, structuredClone(revocation));
++                }
++                return;
++              }
+               if (table === users) {
++                if (failNextUserUpsert) {
++                  failNextUserUpsert = false;
++                  throw new Error('Simulated isolated harness user-upsert failure.');
++                }
+                 for (const row of list) {
+                   const u = row as unknown as UserRow;
+                   userRows.set(u.userId, structuredClone(u));
+@@ -427,20 +455,45 @@
+                     }
+                     return [];
+                   }
+-                  if (table === paymentOrders && qSql.includes('"payment_orders"."order_id" = $1')) {
+-                    const existing = paymentOrderRows.get(String(params[0]));
++                  if (table === users && qSql.includes('"users"."user_id" = $1')) {
++                    const userId = String(params[0]);
++                    const existing = userRows.get(userId);
+                     if (!existing) return [];
+-                    if (qSql.includes('"payment_orders"."status" = $2') && existing.status !== String(params[1])) {
+-                      return [];
++                    const updated = { ...existing, ...fields };
++                    userRows.set(userId, updated);
++                    return [updated];
++                  }
++                  if (table === paymentOrders && qSql.includes('"payment_orders"."order_id" = $1')) {
++                    if (failNextPaymentOrderUpdate) {
++                      failNextPaymentOrderUpdate = false;
++                      throw new Error('Simulated isolated harness payment-order update failure.');
+                     }
+-                    if (
+-                      qSql.includes('"payment_orders"."authority" = $3') &&
+-                      existing.authority !== String(params[2])
+-                    ) {
+-                      return [];
++                    const orderId = String(params[0]);
++                    const existing = paymentOrderRows.get(orderId);
++                    if (!existing) return [];
++                    const checks: Array<[string, keyof typeof existing]> = [
++                      ['order_id', 'orderId'],
++                      ['user_id', 'userId'],
++                      ['authority', 'authority'],
++                      ['status', 'status'],
++                    ];
++                    for (const [column, property] of checks) {
++                      if (column === 'status') {
++                        const inMatch = qSql.match(/"payment_orders"\."status"\s+in\s*\(([^)]*)\)/i);
++                        if (inMatch) {
++                          const allowedStatuses = Array.from(inMatch[1].matchAll(/\$(\d+)/g))
++                            .map((match) => String(params[Number(match[1]) - 1]));
++                          if (!allowedStatuses.includes(String(existing[property]))) return [];
++                          continue;
++                        }
++                      }
++                      const match = qSql.match(new RegExp('"payment_orders"\."' + column + '" = \\$(\\d+)'));
++                      if (match && String(existing[property]) !== String(params[Number(match[1]) - 1])) {
++                        return [];
++                      }
+                     }
+                     const updated = { ...existing, ...fields };
+-                    paymentOrderRows.set(String(params[0]), updated);
++                    paymentOrderRows.set(orderId, updated);
+                     return [updated];
+                   }
+                   return [];
+@@ -462,6 +515,16 @@
+         return {
+           where(whereSql?: SQL) {
+             const execDelete = async () => {
++              if (table === adminSessionRevocations) {
++                const { sql: qSql, params } = whereSql ? dialect.sqlToQuery(whereSql) : { sql: '', params: [] };
++                const match = qSql.match(/"admin_session_revocations"\."expires_at" <= \$(\d+)/);
++                if (!match) throw new Error(`Unexpected admin-session delete predicate: ${qSql}`);
++                const cutoff = new Date(String(params[Number(match[1]) - 1])).getTime();
++                for (const [jti, row] of adminRevocationRows.entries()) {
++                  if (new Date(row.expiresAt).getTime() <= cutoff) adminRevocationRows.delete(jti);
++                }
++                return [];
++              }
+               if (table === authTokens) {
+                 const deleted: Array<{ token: string }> = [];
+                 for (const [k, r] of tokenRows.entries()) {
+@@ -505,7 +568,37 @@
+       },
+ 
+       async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+-        return await fn(buildExecutor());
++        const snapshot = {
++          configRow: structuredClone(configRow),
++          levelRows: new Map(Array.from(levelRows.entries()).map(([k, v]) => [k, structuredClone(v)])),
++          questionRows: structuredClone(questionRows),
++          tipRows: structuredClone(tipRows),
++          userRows: new Map(Array.from(userRows.entries()).map(([k, v]) => [k, structuredClone(v)])),
++          completedLevelsRows: structuredClone(completedLevelsRows),
++          unlockedRegionsRows: structuredClone(unlockedRegionsRows),
++          badgeRows: structuredClone(badgeRows),
++          dailyChallengeCompletionRows: structuredClone(dailyChallengeCompletionRows),
++          paymentOrderRows: new Map(Array.from(paymentOrderRows.entries()).map(([k, v]) => [k, structuredClone(v)])),
++          adminRevocationRows: new Map(Array.from(adminRevocationRows.entries()).map(([k, v]) => [k, structuredClone(v)])),
++        };
++        try {
++          return await fn(buildExecutor());
++        } catch (error) {
++          configRow = snapshot.configRow;
++          for (const map of [levelRows, userRows, paymentOrderRows, adminRevocationRows]) map.clear();
++          snapshot.levelRows.forEach((v, k) => levelRows.set(k, v));
++          snapshot.userRows.forEach((v, k) => userRows.set(k, v));
++          snapshot.paymentOrderRows.forEach((v, k) => paymentOrderRows.set(k, v));
++          snapshot.adminRevocationRows.forEach((v, k) => adminRevocationRows.set(k, v));
++          for (const arr of [questionRows, tipRows, completedLevelsRows, unlockedRegionsRows, badgeRows, dailyChallengeCompletionRows]) arr.splice(0, arr.length);
++          questionRows.push(...snapshot.questionRows);
++          tipRows.push(...snapshot.tipRows);
++          completedLevelsRows.push(...snapshot.completedLevelsRows);
++          unlockedRegionsRows.push(...snapshot.unlockedRegionsRows);
++          badgeRows.push(...snapshot.badgeRows);
++          dailyChallengeCompletionRows.push(...snapshot.dailyChallengeCompletionRows);
++          throw error;
++        }
+       },
+     };
+   }
+@@ -539,6 +632,16 @@
+     seedRawToken(row: AuthTokenRow) {
+       tokenRows.set(row.token, row);
+     },
++    failNextUserWrite() {
++      failNextUserUpsert = true;
++    },
++    failNextPaymentOrderUpdate() {
++      failNextPaymentOrderUpdate = true;
++    },
++    isAdminSessionRevoked(jti: string) {
++      const row = adminRevocationRows.get(jti);
++      return Boolean(row && new Date(row.expiresAt).getTime() > Date.now());
++    },
+     snapshotAllState() {
+       return JSON.stringify({
+         configRow,
+@@ -551,6 +654,7 @@
+         dailyChallengeCompletionRows,
+         purchaseRows,
+         paymentOrders: Array.from(paymentOrderRows.entries()),
++        adminRevocations: Array.from(adminRevocationRows.entries()),
+         shareRows,
+       });
+     },
+@@ -1505,6 +1609,31 @@
+         });
+         assert.equal(postLogoutReplay.status, 401);
+ 
++        // A separate server instance sharing the same storage must also observe logout.
++        const peerSrv = await startServerWithEnv(adapter, {
++          CODELAND_ADMIN_API_KEY: ADMIN_SECRET,
++          CODELAND_ADMIN_SESSION_SECRET: 'admin_hmac_secret_v1',
++        });
++        try {
++          const peerSession = await fetch(`${peerSrv.baseUrl}/api/v1/admin/auth/session`, {
++            headers: { Cookie: cookiePair },
++          });
++          assert.equal(peerSession.status, 200);
++          const peerSessionJson = (await peerSession.json()) as { authenticated: boolean };
++          assert.equal(peerSessionJson.authenticated, false);
++          const peerReplay = await fetch(`${peerSrv.baseUrl}/api/v1/users`, {
++            headers: {
++              Cookie: cookiePair,
++              'X-CSRF-Token': loginBody.csrfToken,
++              Origin: peerSrv.baseUrl,
++            },
++          });
++          assert.equal(peerReplay.status, 401);
++        } finally {
++          peerSrv.restoreEnv();
++          await closeServer(peerSrv.server);
++        }
++
+         // Rotating CODELAND_ADMIN_API_KEY immediately invalidates prior session cookies
+         const freshLogin = await fetch(`${srv.baseUrl}/api/v1/admin/auth/login`, {
+           method: 'POST',
+@@ -1628,6 +1757,7 @@
+ 
+       // Live gateway server with mocked Zarinpal PSP HTTP responses
+       let failGatewayVerify = false;
++      let liveAuthorityCounter = 0;
+       const liveSrv = await startServerWithEnv(
+         adapter,
+         {
+@@ -1641,8 +1771,9 @@
+           gatewayFetch: async (url) => {
+             const urlStr = String(url);
+             if (urlStr.endsWith('/request.json')) {
++              liveAuthorityCounter += 1;
+               return new Response(
+-                JSON.stringify({ data: { code: 100, authority: 'A000000000LIVEAUTH1' } }),
++                JSON.stringify({ data: { code: 100, authority: `A000000000LIVEAUTH${liveAuthorityCounter}` } }),
+                 { status: 200, headers: { 'Content-Type': 'application/json' } }
+               );
+             }
+@@ -1661,6 +1792,42 @@
+       );
+ 
+       try {
++        // Reject a public-but-untrusted HTTPS host too; HTTPS alone is not an SSRF boundary.
++        const beforeUntrustedGateway = harness.snapshotAllState();
++        const untrustedGatewaySrv = await startServerWithEnv(
++          adapter,
++          {
++            CODELAND_ADMIN_API_KEY: 'sec-test-admin-key-123',
++            PAYMENT_GATEWAY_SANDBOX: 'false',
++            PAYMENT_GATEWAY_MERCHANT_ID: '00000000-0000-0000-0000-000000000001',
++            PAYMENT_GATEWAY_BASE_URL: 'https://attacker.example/payments',
++          }
++        );
++        try {
++          const untrustedGatewayResponse = await fetch(`${untrustedGatewaySrv.baseUrl}/api/v1/payments/create`, {
++            method: 'POST',
++            headers: {
++              'Content-Type': 'application/json',
++              Authorization: `Bearer ${tokenB}`,
++            },
++            body: JSON.stringify({
++              userId: userB.userId,
++              skuId: 'pro_monthly',
++              gateway: 'zarinpal',
++              callbackUrl: 'codeland://payment-result',
++            }),
++          });
++          assert.equal(untrustedGatewayResponse.status, 500);
++          assert.match(
++            String(((await untrustedGatewayResponse.json()) as { error?: string }).error || ''),
++            /approved HTTPS zarinpal gateway host/i
++          );
++          assert.equal(harness.snapshotAllState(), beforeUntrustedGateway);
++        } finally {
++          untrustedGatewaySrv.restoreEnv();
++          await closeServer(untrustedGatewaySrv.server);
++        }
++
+         // Reject untrusted callbackUrl domain
+         const badCbRes = await fetch(`${liveSrv.baseUrl}/api/v1/payments/create`, {
+           method: 'POST',
+@@ -1699,7 +1866,7 @@
+         };
+         assert.equal(liveOrd.sandbox, false);
+         assert.equal(liveOrd.authority, 'A000000000LIVEAUTH1');
+-        assert.ok(liveOrd.checkoutUrl.startsWith('https://api.zarinpal.com/pg/StartPay/'));
++        assert.ok(liveOrd.checkoutUrl.startsWith('https://www.zarinpal.com/pg/StartPay/'));
+ 
+         // Live gateway failure MUST NOT fake verification success
+         failGatewayVerify = true;
+@@ -1728,8 +1895,29 @@
+         });
+         assert.equal(badWhSig.status, 401);
+ 
+-        // Concurrent live verify race -> atomic claim grants entitlements cleanly
++        // A DB failure during the entitlement write must roll back the temporary
++        // payment-order claim; a subsequent retry must still be able to grant access.
+         failGatewayVerify = false;
++        const beforeFailedGrant = harness.snapshotUsersOnly();
++        harness.failNextUserWrite();
++        const failedGrantWrite = await fetch(`${liveSrv.baseUrl}/api/v1/payments/verify`, {
++          method: 'POST',
++          headers: {
++            'Content-Type': 'application/json',
++            Authorization: `Bearer ${tokenB}`,
++          },
++          body: JSON.stringify({
++            userId: userB.userId,
++            orderId: liveOrd.orderId,
++            authority: liveOrd.authority,
++          }),
++        });
++        assert.equal(failedGrantWrite.status, 500);
++        const pendingAfterWriteFailure = await adapter.getPaymentOrderById(liveOrd.orderId);
++        assert.equal(pendingAfterWriteFailure?.status, 'pending');
++        assert.equal(harness.snapshotUsersOnly(), beforeFailedGrant);
++
++        // Concurrent live verify retry -> atomic claim grants entitlements cleanly.
+         const [r1, r2] = await Promise.all([
+           fetch(`${liveSrv.baseUrl}/api/v1/payments/verify`, {
+             method: 'POST',
+@@ -1801,6 +1989,42 @@
+         assert.equal(validWh.status, 200);
+         const validWhJson = (await validWh.json()) as { idempotentReplay: boolean };
+         assert.equal(validWhJson.idempotentReplay, true);
++
++        // The pending order is durable before the PSP request. If the post-init
++        // DB write of the provider authority fails, a verified provider callback
++        // can recover the same order without creating a second provider payment.
++        harness.failNextPaymentOrderUpdate();
++        const recoverableCreate = await fetch(`${liveSrv.baseUrl}/api/v1/payments/create`, {
++          method: 'POST',
++          headers: {
++            'Content-Type': 'application/json',
++            Authorization: `Bearer ${tokenB}`,
++          },
++          body: JSON.stringify({
++            userId: userB.userId,
++            skuId: 'pro_quarterly',
++            gateway: 'zarinpal',
++            callbackUrl: 'codeland://payment-result',
++          }),
++        });
++        assert.equal(recoverableCreate.status, 503);
++        const recoverablePayload = (await recoverableCreate.json()) as {
++          orderId: string;
++          checkoutUrl: string;
++          callbackRecoveryPending: boolean;
++        };
++        assert.equal(recoverablePayload.callbackRecoveryPending, true);
++        assert.ok(recoverablePayload.checkoutUrl.startsWith('https://www.zarinpal.com/pg/StartPay/'));
++        const initializingOrder = await adapter.getPaymentOrderById(recoverablePayload.orderId);
++        assert.equal(initializingOrder?.status, 'initializing');
++
++        const recoveredCallback = await fetch(
++          `${liveSrv.baseUrl}/api/v1/payments/callback?orderId=${encodeURIComponent(recoverablePayload.orderId)}&Authority=A000000000LIVEAUTH2&Status=OK`
++        );
++        assert.equal(recoveredCallback.status, 200);
++        const recoveredOrder = await adapter.getPaymentOrderById(recoverablePayload.orderId);
++        assert.equal(recoveredOrder?.status, 'verified');
++        assert.equal(recoveredOrder?.authority, 'A000000000LIVEAUTH2');
+       } finally {
+         liveSrv.restoreEnv();
+         await closeServer(liveSrv.server);
+@@ -1823,6 +2047,8 @@
+             sessionMax: 2,
+             adminLoginMax: 2,
+             paymentVerifyMax: 2,
++            paymentCallbackMax: 2,
++            paymentWebhookMax: 2,
+           },
+         }
+       );
+@@ -1841,7 +2067,7 @@
+         const rlLogin3 = await fetch(`${rlSrv.baseUrl}/api/v1/auth/login`, {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+-          body: JSON.stringify({ email: 'seca@example.com', password: 'wrong' }),
++          body: JSON.stringify({ email: 'different-account@example.com', password: 'wrong' }),
+         });
+         assert.equal(rlLogin3.status, 429);
+         assert.ok(rlLogin3.headers.get('retry-after'));
+@@ -1898,10 +2124,29 @@
+         const rlPay3 = await fetch(`${rlSrv.baseUrl}/api/v1/payments/verify`, {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+-          body: JSON.stringify({ userId: userA.userId, orderId: 'ord_missing_rl' }),
++          body: JSON.stringify({ userId: userA.userId, orderId: 'different-order-id' }),
+         });
+         assert.equal(rlPay3.status, 429);
+         assert.ok(rlPay3.headers.get('retry-after'));
++
++        // 5) PSP callbacks are public by design, so cap repeated provider/IP probes.
++        await fetch(`${rlSrv.baseUrl}/api/v1/payments/callback`);
++        await fetch(`${rlSrv.baseUrl}/api/v1/payments/callback`);
++        const rlCallback3 = await fetch(`${rlSrv.baseUrl}/api/v1/payments/callback`);
++        assert.equal(rlCallback3.status, 429);
++        assert.ok(rlCallback3.headers.get('retry-after'));
++
++        // 6) Webhooks are also rate-limited before HMAC parsing/provider verification.
++        const webhookRequest = () => fetch(`${rlSrv.baseUrl}/api/v1/payments/webhook`, {
++          method: 'POST',
++          headers: { 'Content-Type': 'application/json' },
++          body: JSON.stringify({ orderId: 'any' }),
++        });
++        await webhookRequest();
++        await webhookRequest();
++        const rlWebhook3 = await webhookRequest();
++        assert.equal(rlWebhook3.status, 429);
++        assert.ok(rlWebhook3.headers.get('retry-after'));
+       } finally {
+         rlSrv.restoreEnv();
+         await closeServer(rlSrv.server);
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/server/scripts/verifyProductionPersistence.ts /mnt/data/codeland_review_work/backend/server/scripts/verifyProductionPersistence.ts
+--- /mnt/data/codeland_review_work/backend_original/server/scripts/verifyProductionPersistence.ts	2026-12-06 11:07:58.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/server/scripts/verifyProductionPersistence.ts	2026-12-06 11:49:14.804525130 +0000
+@@ -248,6 +248,24 @@
+   const sqlText = fs.readFileSync(sqlPath, 'utf8');
+   assertSqlIsStrictlyAdditive(sqlText);
+ 
++  const adminSessionsMigrationPath = path.resolve(
++    __dirname,
++    '..',
++    'migrations',
++    '0002_admin_session_revocations.sql'
++  );
++  const adminSessionsSql = fs.readFileSync(adminSessionsMigrationPath, 'utf8');
++  assertSqlIsStrictlyAdditive(adminSessionsSql);
++  for (const token of [
++    'CREATE TABLE IF NOT EXISTS admin_session_revocations',
++    'jti text PRIMARY KEY',
++    'expires_at timestamptz NOT NULL',
++    'CREATE INDEX IF NOT EXISTS admin_session_revocations_expires_at_idx',
++    'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE admin_session_revocations TO ai_studio_app_user',
++  ]) {
++    assert.ok(adminSessionsSql.includes(token), `Missing admin-session migration token: ${token}`);
++  }
++
+   const expectedTokens = [
+     'CREATE TABLE IF NOT EXISTS app_config',
+     'CREATE TABLE IF NOT EXISTS users',
+@@ -261,7 +279,7 @@
+   for (const token of expectedTokens) {
+     assert.ok(sqlText.includes(token), `Missing expected migration DDL token: ${token}`);
+   }
+-  console.log('[verify]   PASS: Additive migration SQL is strictly non-destructive & schema-complete.');
++  console.log('[verify]   PASS: Core schema migration and admin-session revocation migration are strictly additive.');
+ }
+ 
+ async function verifyReadOnlyLiveProductionConnection(): Promise<void> {
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/server/storage/PostgresStorageAdapter.ts /mnt/data/codeland_review_work/backend/server/storage/PostgresStorageAdapter.ts
+--- /mnt/data/codeland_review_work/backend_original/server/storage/PostgresStorageAdapter.ts	2026-12-06 11:07:58.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/server/storage/PostgresStorageAdapter.ts	2026-12-06 11:49:14.804380974 +0000
+@@ -7,6 +7,7 @@
+ } from '../../src/db/index.ts';
+ import {
+   appConfig,
++  adminSessionRevocations,
+   authTokens,
+   dailyChallenges,
+   dailyTips,
+@@ -261,6 +262,7 @@
+       'daily_challenges',
+       'users',
+       'auth_tokens',
++      'admin_session_revocations',
+       'user_completed_levels',
+       'user_unlocked_regions',
+       'user_badges',
+@@ -280,6 +282,8 @@
+       ['users', 'email'],
+       ['users', 'password_hash'],
+       ['auth_tokens', 'token'],
++      ['admin_session_revocations', 'jti'],
++      ['admin_session_revocations', 'expires_at'],
+       ['payment_orders', 'order_id'],
+       ['purchases', 'id'],
+       ['shares', 'id'],
+@@ -288,7 +292,7 @@
+     let schemaVersion = 0;
+ 
+     try {
+-      const [tablesRes, colsRes, idxRes, v5DataRes] = await Promise.all([
++      const [tablesRes, colsRes, idxRes, adminSessionPrivilegesRes, v5DataRes] = await Promise.all([
+         pool.query<{ table_name: string }>(
+           `SELECT table_name
+            FROM information_schema.tables
+@@ -305,6 +309,18 @@
+            WHERE schemaname = 'public' AND indexname = 'users_email_lower_idx'`
+         ),
+         pool.query<{
++          can_select: boolean;
++          can_insert: boolean;
++          can_update: boolean;
++          can_delete: boolean;
++        }>(
++          `SELECT
++             has_table_privilege(current_user, 'public.admin_session_revocations', 'SELECT') AS can_select,
++             has_table_privilege(current_user, 'public.admin_session_revocations', 'INSERT') AS can_insert,
++             has_table_privilege(current_user, 'public.admin_session_revocations', 'UPDATE') AS can_update,
++             has_table_privilege(current_user, 'public.admin_session_revocations', 'DELETE') AS can_delete`
++        ),
++        pool.query<{
+           schema_version: number;
+           has_guidebooks: boolean;
+           regions_count: number;
+@@ -328,7 +344,7 @@
+       const missingTables = requiredTables.filter((t) => !presentTables.has(t));
+       if (missingTables.length > 0) {
+         throw new Error(
+-          `PostgreSQL database "${databaseName}" is missing required Schema v5 tables (${missingTables.join(', ')}).`
++          `PostgreSQL database "${databaseName}" is missing required application tables (${missingTables.join(', ')}).`
+         );
+       }
+ 
+@@ -338,7 +354,7 @@
+         .filter((key) => !presentCols.has(key));
+       if (missingCols.length > 0) {
+         throw new Error(
+-          `PostgreSQL database "${databaseName}" is missing required Schema v5 columns (${missingCols.join(', ')}).`
++          `PostgreSQL database "${databaseName}" is missing required application columns (${missingCols.join(', ')}).`
+         );
+       }
+ 
+@@ -348,6 +364,18 @@
+         );
+       }
+ 
++      const adminSessionPrivileges = adminSessionPrivilegesRes.rows[0];
++      if (
++        !adminSessionPrivileges?.can_select ||
++        !adminSessionPrivileges.can_insert ||
++        !adminSessionPrivileges.can_update ||
++        !adminSessionPrivileges.can_delete
++      ) {
++        throw new Error(
++          `PostgreSQL runtime user "${currentUser}" lacks SELECT/INSERT/UPDATE/DELETE privileges on public.admin_session_revocations. Apply migration 0002 using the privileged migration account before deploying this revision.`
++        );
++      }
++
+       const v5Row = v5DataRes.rows[0];
+       schemaVersion = v5Row?.schema_version ?? 0;
+       if (
+@@ -367,6 +395,8 @@
+       if (
+         error instanceof Error &&
+         (error.message.includes('Schema v5') ||
++          error.message.includes('required application tables') ||
++          error.message.includes('required application columns') ||
+           error.message.includes('required index') ||
+           error.message.includes('Refusing'))
+       ) {
+@@ -548,27 +578,30 @@
+     await this.seedPromise;
+   }
+ 
+-  private async hydrateUsers(userRows: Array<typeof users.$inferSelect>): Promise<UserProfile[]> {
++  private async hydrateUsers(
++    userRows: Array<typeof users.$inferSelect>,
++    executor: any = this.dbClient
++  ): Promise<UserProfile[]> {
+     if (userRows.length === 0) return [];
+     const userIds = userRows.map((u) => u.userId);
+ 
+     const [completedRows, unlockedRows, badgeRows, dailyRows] = await Promise.all([
+-      this.dbClient
++      executor
+         .select()
+         .from(userCompletedLevels)
+         .where(inArray(userCompletedLevels.userId, userIds))
+         .orderBy(asc(userCompletedLevels.orderIndex), asc(userCompletedLevels.completedAt)),
+-      this.dbClient
++      executor
+         .select()
+         .from(userUnlockedRegions)
+         .where(inArray(userUnlockedRegions.userId, userIds))
+         .orderBy(asc(userUnlockedRegions.orderIndex), asc(userUnlockedRegions.unlockedAt)),
+-      this.dbClient
++      executor
+         .select()
+         .from(userBadges)
+         .where(inArray(userBadges.userId, userIds))
+         .orderBy(asc(userBadges.orderIndex), asc(userBadges.unlockedAt)),
+-      this.dbClient
++      executor
+         .select()
+         .from(userDailyChallenges)
+         .where(inArray(userDailyChallenges.userId, userIds))
+@@ -1044,123 +1077,116 @@
+     }
+   }
+ 
+-  async saveUser(user: UserProfile): Promise<UserProfile> {
+-    await this.ensureSeeded();
+-    try {
+-      const normalizedEmail = user.email ? user.email.trim().toLowerCase() : null;
+-      if (normalizedEmail) {
+-        user.email = normalizedEmail;
+-      }
+-      await this.dbClient.transaction(async (tx) => {
+-        const createdAt = new Date(user.createdAt);
+-        const updatedAt = new Date(user.updatedAt);
++  private async persistUserWithExecutor(executor: any, user: UserProfile): Promise<void> {
++    const normalizedEmail = user.email ? user.email.trim().toLowerCase() : null;
++    if (normalizedEmail) user.email = normalizedEmail;
++    const createdAt = new Date(user.createdAt);
++    const updatedAt = new Date(user.updatedAt);
++
++    await executor
++      .insert(users)
++      .values({
++        userId: user.userId,
++        deviceId: user.deviceId,
++        email: normalizedEmail,
++        passwordHash: user.passwordHash ?? null,
++        displayName: user.displayName,
++        xp: user.xp,
++        streakDays: user.streakDays,
++        bestStreakDays: user.bestStreakDays,
++        lastActiveDateTehran: user.lastActiveDateTehran,
++        levelsCompletedSinceInterstitial: user.levelsCompletedSinceInterstitial,
++        shareCount: user.shareCount,
++        adFree: user.entitlements.adFree,
++        premiumRegionsUnlocked: user.entitlements.premiumRegionsUnlocked,
++        settings: user.settings,
++        learningState: user.learningState ?? null,
++        createdAt,
++        updatedAt,
++      })
++      .onConflictDoUpdate({
++        target: users.userId,
++        set: {
++          deviceId: user.deviceId,
++          email: user.email ?? null,
++          passwordHash: user.passwordHash ?? null,
++          displayName: user.displayName,
++          xp: user.xp,
++          streakDays: user.streakDays,
++          bestStreakDays: user.bestStreakDays,
++          lastActiveDateTehran: user.lastActiveDateTehran,
++          levelsCompletedSinceInterstitial: user.levelsCompletedSinceInterstitial,
++          shareCount: user.shareCount,
++          adFree: user.entitlements.adFree,
++          premiumRegionsUnlocked: user.entitlements.premiumRegionsUnlocked,
++          settings: user.settings,
++          learningState: user.learningState ?? null,
++          updatedAt,
++        },
++      });
+ 
+-        await tx
+-          .insert(users)
+-          .values({
+-            userId: user.userId,
+-            deviceId: user.deviceId,
+-            email: normalizedEmail,
+-            passwordHash: user.passwordHash ?? null,
+-            displayName: user.displayName,
+-            xp: user.xp,
+-            streakDays: user.streakDays,
+-            bestStreakDays: user.bestStreakDays,
+-            lastActiveDateTehran: user.lastActiveDateTehran,
+-            levelsCompletedSinceInterstitial: user.levelsCompletedSinceInterstitial,
+-            shareCount: user.shareCount,
+-            adFree: user.entitlements.adFree,
+-            premiumRegionsUnlocked: user.entitlements.premiumRegionsUnlocked,
+-            settings: user.settings,
+-            learningState: user.learningState ?? null,
+-            createdAt,
+-            updatedAt,
+-          })
+-          .onConflictDoUpdate({
+-            target: users.userId,
+-            set: {
+-              deviceId: user.deviceId,
+-              email: user.email ?? null,
+-              passwordHash: user.passwordHash ?? null,
+-              displayName: user.displayName,
+-              xp: user.xp,
+-              streakDays: user.streakDays,
+-              bestStreakDays: user.bestStreakDays,
+-              lastActiveDateTehran: user.lastActiveDateTehran,
+-              levelsCompletedSinceInterstitial: user.levelsCompletedSinceInterstitial,
+-              shareCount: user.shareCount,
+-              adFree: user.entitlements.adFree,
+-              premiumRegionsUnlocked: user.entitlements.premiumRegionsUnlocked,
+-              settings: user.settings,
+-              learningState: user.learningState ?? null,
+-              updatedAt,
+-            },
+-          });
++    const uniqueCompletedLevels = Array.from(new Set(user.completedLevelIds));
++    if (uniqueCompletedLevels.length > 0) {
++      await executor
++        .insert(userCompletedLevels)
++        .values(uniqueCompletedLevels.map((levelId, idx) => ({
++          userId: user.userId,
++          levelId,
++          orderIndex: idx,
++        })))
++        .onConflictDoNothing({
++          target: [userCompletedLevels.userId, userCompletedLevels.levelId],
++        });
++    }
+ 
+-        const uniqueCompletedLevels = Array.from(new Set(user.completedLevelIds));
+-        if (uniqueCompletedLevels.length > 0) {
+-          await tx
+-            .insert(userCompletedLevels)
+-            .values(
+-              uniqueCompletedLevels.map((levelId, idx) => ({
+-                userId: user.userId,
+-                levelId,
+-                orderIndex: idx,
+-              }))
+-            )
+-            .onConflictDoNothing({
+-              target: [userCompletedLevels.userId, userCompletedLevels.levelId],
+-            });
+-        }
++    const uniqueUnlockedRegions = Array.from(new Set(user.unlockedRegionIds));
++    if (uniqueUnlockedRegions.length > 0) {
++      await executor
++        .insert(userUnlockedRegions)
++        .values(uniqueUnlockedRegions.map((regionId, idx) => ({
++          userId: user.userId,
++          regionId,
++          orderIndex: idx,
++        })))
++        .onConflictDoNothing({
++          target: [userUnlockedRegions.userId, userUnlockedRegions.regionId],
++        });
++    }
+ 
+-        const uniqueUnlockedRegions = Array.from(new Set(user.unlockedRegionIds));
+-        if (uniqueUnlockedRegions.length > 0) {
+-          await tx
+-            .insert(userUnlockedRegions)
+-            .values(
+-              uniqueUnlockedRegions.map((regionId, idx) => ({
+-                userId: user.userId,
+-                regionId,
+-                orderIndex: idx,
+-              }))
+-            )
+-            .onConflictDoNothing({
+-              target: [userUnlockedRegions.userId, userUnlockedRegions.regionId],
+-            });
+-        }
++    const uniqueBadges = Array.from(new Set(user.unlockedBadgeIds));
++    if (uniqueBadges.length > 0) {
++      await executor
++        .insert(userBadges)
++        .values(uniqueBadges.map((badgeId, idx) => ({
++          userId: user.userId,
++          badgeId,
++          orderIndex: idx,
++        })))
++        .onConflictDoNothing({
++          target: [userBadges.userId, userBadges.badgeId],
++        });
++    }
+ 
+-        const uniqueBadges = Array.from(new Set(user.unlockedBadgeIds));
+-        if (uniqueBadges.length > 0) {
+-          await tx
+-            .insert(userBadges)
+-            .values(
+-              uniqueBadges.map((badgeId, idx) => ({
+-                userId: user.userId,
+-                badgeId,
+-                orderIndex: idx,
+-              }))
+-            )
+-            .onConflictDoNothing({
+-              target: [userBadges.userId, userBadges.badgeId],
+-            });
+-        }
++    const uniqueDailyDates = Array.from(new Set(user.completedDailyChallengeDates));
++    if (uniqueDailyDates.length > 0) {
++      await executor
++        .insert(userDailyChallenges)
++        .values(uniqueDailyDates.map((tehranDate) => ({
++          userId: user.userId,
++          tehranDate,
++        })))
++        .onConflictDoNothing({
++          target: [userDailyChallenges.userId, userDailyChallenges.tehranDate],
++        });
++    }
++  }
+ 
+-        const uniqueDailyDates = Array.from(new Set(user.completedDailyChallengeDates));
+-        if (uniqueDailyDates.length > 0) {
+-          await tx
+-            .insert(userDailyChallenges)
+-            .values(
+-              uniqueDailyDates.map((tehranDate) => ({
+-                userId: user.userId,
+-                tehranDate,
+-              }))
+-            )
+-            .onConflictDoNothing({
+-              target: [userDailyChallenges.userId, userDailyChallenges.tehranDate],
+-            });
+-        }
++  async saveUser(user: UserProfile): Promise<UserProfile> {
++    await this.ensureSeeded();
++    try {
++      await this.dbClient.transaction(async (tx) => {
++        await this.persistUserWithExecutor(tx, user);
+       });
+-
+       return user;
+     } catch (error) {
+       throw wrapDbError('saveUser', error);
+@@ -1285,6 +1311,47 @@
+     }
+   }
+ 
++  async revokeAdminSessionJti(jti: string, expiresAt: string): Promise<void> {
++    await this.ensureSeeded();
++    const expires = new Date(expiresAt);
++    if (!jti.trim() || !Number.isFinite(expires.getTime()) || expires.getTime() <= Date.now()) {
++      return;
++    }
++    const now = new Date();
++    try {
++      await this.dbClient.transaction(async (tx) => {
++        await tx.delete(adminSessionRevocations).where(lte(adminSessionRevocations.expiresAt, now));
++        await tx
++          .insert(adminSessionRevocations)
++          .values({ jti, expiresAt: expires, revokedAt: now })
++          .onConflictDoUpdate({
++            target: adminSessionRevocations.jti,
++            set: { expiresAt: expires, revokedAt: now },
++          });
++      });
++    } catch (error) {
++      throw wrapDbError('revokeAdminSessionJti', error);
++    }
++  }
++
++  async isAdminSessionJtiRevoked(jti: string): Promise<boolean> {
++    await this.ensureSeeded();
++    if (!jti.trim()) return false;
++    try {
++      const rows = await this.dbClient
++        .select({ jti: adminSessionRevocations.jti })
++        .from(adminSessionRevocations)
++        .where(and(
++          eq(adminSessionRevocations.jti, jti),
++          gt(adminSessionRevocations.expiresAt, new Date())
++        ))
++        .limit(1);
++      return rows.length > 0;
++    } catch (error) {
++      throw wrapDbError('isAdminSessionJtiRevoked', error);
++    }
++  }
++
+   async addPurchase(record: PurchaseVerificationRecord): Promise<PurchaseVerificationRecord> {
+     await this.ensureSeeded();
+     try {
+@@ -1374,20 +1441,107 @@
+   async updatePaymentOrder(record: PaymentOrderRecord): Promise<PaymentOrderRecord> {
+     await this.ensureSeeded();
+     try {
+-      await this.dbClient
++      const rows = await this.dbClient
+         .update(paymentOrders)
+         .set({
++          userId: record.userId,
++          skuId: record.skuId,
++          amountToman: record.amountToman,
++          currency: record.currency,
++          gateway: record.gateway,
++          authority: record.authority,
++          checkoutUrl: record.checkoutUrl,
+           status: record.status,
++          sandbox: record.sandbox,
+           refId: record.refId ?? null,
++          createdAt: new Date(record.createdAt),
+           verifiedAt: record.verifiedAt ? new Date(record.verifiedAt) : null,
+         })
+-        .where(eq(paymentOrders.orderId, record.orderId));
+-      return record;
++        .where(eq(paymentOrders.orderId, record.orderId))
++        .returning();
++      if (!rows[0]) throw new Error('Payment order update did not match an existing order.');
++      return mapPaymentOrderRow(rows[0]);
+     } catch (error) {
+       throw wrapDbError('updatePaymentOrder', error);
+     }
+   }
+ 
++  async completePaymentOrderWithUser(params: {
++    orderId: string;
++    expectedAuthority: string;
++    userId: string;
++    refId: string;
++    verifiedAt: string;
++    applyEntitlements: (user: UserProfile) => void;
++  }): Promise<{ order: PaymentOrderRecord; user: UserProfile } | null> {
++    await this.ensureSeeded();
++    try {
++      return await this.dbClient.transaction(async (tx) => {
++        // Claim the order inside the same transaction as the user entitlement write.
++        // The intermediate status is never committed: rollback restores 'pending'.
++        const claimedRows = await tx
++          .update(paymentOrders)
++          .set({
++            status: 'granting_entitlements',
++            refId: params.refId,
++            verifiedAt: new Date(params.verifiedAt),
++          })
++          .where(and(
++            eq(paymentOrders.orderId, params.orderId),
++            eq(paymentOrders.userId, params.userId),
++            eq(paymentOrders.authority, params.expectedAuthority),
++            eq(paymentOrders.status, 'pending')
++          ))
++          .returning();
++        if (claimedRows.length === 0) return null;
++
++        // Lock the user's row so two different successful payment orders for the
++        // same account cannot overwrite each other's subscription/heart updates.
++        const lockedUserRows = await tx
++          .update(users)
++          .set({ updatedAt: new Date(params.verifiedAt) })
++          .where(eq(users.userId, params.userId))
++          .returning();
++        if (lockedUserRows.length === 0) {
++          throw new Error('Payment owner no longer exists; entitlement grant was not committed.');
++        }
++
++        const hydrated = await this.hydrateUsers(lockedUserRows, tx);
++        const currentUser = hydrated[0];
++        if (!currentUser) {
++          throw new Error('Payment owner could not be loaded; entitlement grant was not committed.');
++        }
++
++        params.applyEntitlements(currentUser);
++        currentUser.updatedAt = params.verifiedAt;
++        await this.persistUserWithExecutor(tx, currentUser);
++
++        const completedRows = await tx
++          .update(paymentOrders)
++          .set({
++            status: 'verified',
++            refId: params.refId,
++            verifiedAt: new Date(params.verifiedAt),
++          })
++          .where(and(
++            eq(paymentOrders.orderId, params.orderId),
++            eq(paymentOrders.status, 'granting_entitlements')
++          ))
++          .returning();
++        if (completedRows.length === 0) {
++          throw new Error('Payment order final status could not be committed.');
++        }
++
++        return {
++          order: mapPaymentOrderRow(completedRows[0]),
++          user: currentUser,
++        };
++      });
++    } catch (error) {
++      throw wrapDbError('completePaymentOrderWithUser', error);
++    }
++  }
++
+   async claimPendingPaymentOrderStatus(params: {
+     orderId: string;
+     expectedAuthority?: string;
+@@ -1397,13 +1551,16 @@
+   }): Promise<PaymentOrderRecord | null> {
+     await this.ensureSeeded();
+     try {
++      const eligibleStatuses = params.nextStatus === 'failed'
++        ? inArray(paymentOrders.status, ['pending', 'initializing'])
++        : eq(paymentOrders.status, 'pending');
+       const condition = params.expectedAuthority
+         ? and(
+             eq(paymentOrders.orderId, params.orderId),
+-            eq(paymentOrders.status, 'pending'),
++            eligibleStatuses,
+             eq(paymentOrders.authority, params.expectedAuthority)
+           )
+-        : and(eq(paymentOrders.orderId, params.orderId), eq(paymentOrders.status, 'pending'));
++        : and(eq(paymentOrders.orderId, params.orderId), eligibleStatuses);
+ 
+       const rows = await this.dbClient
+         .update(paymentOrders)
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/server/storage/StorageAdapter.ts /mnt/data/codeland_review_work/backend/server/storage/StorageAdapter.ts
+--- /mnt/data/codeland_review_work/backend_original/server/storage/StorageAdapter.ts	2026-12-06 11:07:58.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/server/storage/StorageAdapter.ts	2026-12-06 11:31:49.481594119 +0000
+@@ -98,6 +98,8 @@
+     expectedUserId: string,
+     nextToken: AuthTokenRecord
+   ): Promise<AuthTokenRecord | null>;
++  revokeAdminSessionJti(jti: string, expiresAt: string): Promise<void>;
++  isAdminSessionJtiRevoked(jti: string): Promise<boolean>;
+ 
+   // Purchases, Payment Orders & Shares
+   addPurchase(record: PurchaseVerificationRecord): Promise<PurchaseVerificationRecord>;
+@@ -113,6 +115,14 @@
+     refId?: string | null;
+     verifiedAt?: string | null;
+   }): Promise<PaymentOrderRecord | null>;
++  completePaymentOrderWithUser(params: {
++    orderId: string;
++    expectedAuthority: string;
++    userId: string;
++    refId: string;
++    verifiedAt: string;
++    applyEntitlements: (user: UserProfile) => void;
++  }): Promise<{ order: PaymentOrderRecord; user: UserProfile } | null>;
+   listPaymentOrders(userId?: string): Promise<PaymentOrderRecord[]>;
+   addShare(record: ShareEventRecord): Promise<ShareEventRecord>;
+   listShares(userId?: string): Promise<ShareEventRecord[]>;
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/server.ts /mnt/data/codeland_review_work/backend/server.ts
+--- /mnt/data/codeland_review_work/backend_original/server.ts	2026-12-06 11:07:58.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/server.ts	2026-12-06 11:56:44.970670882 +0000
+@@ -134,23 +134,6 @@
+   exp: number;
+ }
+ 
+-const revokedAdminJtis = new Map<string, number>();
+-
+-function pruneRevokedAdminJtis(nowMs: number = Date.now()): void {
+-  for (const [jti, expMs] of revokedAdminJtis.entries()) {
+-    if (expMs <= nowMs) {
+-      revokedAdminJtis.delete(jti);
+-    }
+-  }
+-}
+-
+-function revokeAdminSessionJti(jti: string, expMs: number): void {
+-  pruneRevokedAdminJtis();
+-  if (jti && Number.isFinite(expMs) && expMs > Date.now()) {
+-    revokedAdminJtis.set(jti, expMs);
+-  }
+-}
+-
+ function getConfiguredAdminApiKey(): string {
+   return (process.env.CODELAND_ADMIN_API_KEY || '').trim();
+ }
+@@ -302,10 +285,6 @@
+     ) {
+       return null;
+     }
+-    pruneRevokedAdminJtis(nowMs);
+-    if (revokedAdminJtis.has(parsed.jti)) {
+-      return null;
+-    }
+     return parsed as AdminSessionPayload;
+   } catch {
+     return null;
+@@ -339,7 +318,7 @@
+   return baseParts.join('; ');
+ }
+ 
+-function requireAdminAuth(req: Request, res: Response): boolean {
++async function requireAdminAuth(req: Request, res: Response, storage: StorageAdapter): Promise<boolean> {
+   const configuredKey = getConfiguredAdminApiKey();
+   if (!configuredKey) {
+     res.status(401).json({
+@@ -374,6 +353,13 @@
+     return false;
+   }
+ 
++  // Revocation state is persisted in PostgreSQL so every Cloud Run instance
++  // observes logout immediately; process-local maps are not sufficient.
++  if (await storage.isAdminSessionJtiRevoked(session.jti)) {
++    res.status(401).json({ error: 'Unauthorized. Admin session has been revoked.' });
++    return false;
++  }
++
+   const csrfHeader =
+     typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'].trim() : '';
+   if (!csrfHeader || !safeSecretEqual(csrfHeader, session.csrf)) {
+@@ -560,27 +546,12 @@
+ }
+ 
+ function isPaymentOrderExpired(order: PaymentOrderRecord, nowMs: number = Date.now()): boolean {
+-  if (order.status !== 'pending') return false;
++  if (order.status !== 'pending' && order.status !== 'initializing') return false;
+   const createdMs = Date.parse(order.createdAt);
+   if (!Number.isFinite(createdMs)) return true;
+   return createdMs + getPaymentOrderTtlMinutes() * 60_000 <= nowMs;
+ }
+ 
+-function isPrivateOrMetadataHost(hostname: string): boolean {
+-  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+-  if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+-  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
+-  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) {
+-    return true;
+-  }
+-  const m172 = /^172\.(\d{1,3})\./.exec(h);
+-  if (m172) {
+-    const oct = Number(m172[1]);
+-    if (oct >= 16 && oct <= 31) return true;
+-  }
+-  return false;
+-}
+-
+ function resolveValidatedGatewayBaseUrl(
+   rawConfigured: string,
+   gateway: PaymentGatewayProvider
+@@ -589,9 +560,40 @@
+     rawConfigured.trim() ||
+     (gateway === 'zibal' ? 'https://gateway.zibal.ir' : 'https://api.zarinpal.com/pg/v4/payment');
+   const parsed = new URL(candidate);
+-  if (parsed.protocol !== 'https:' || isPrivateOrMetadataHost(parsed.hostname)) {
+-    throw new Error('PAYMENT_GATEWAY_BASE_URL must be a valid public HTTPS URL.');
++  const hostname = parsed.hostname.toLowerCase();
++  const allowedHosts = gateway === 'zibal'
++    ? new Set(['gateway.zibal.ir'])
++    : new Set(['api.zarinpal.com', 'sandbox.zarinpal.com']);
++
++  // Do not allow arbitrary public HTTPS hosts here. This URL is fetched by the
++  // server and therefore must be a fixed, provider-specific allowlist to avoid
++  // SSRF through a compromised/misconfigured environment variable.
++  if (
++    parsed.protocol !== 'https:' ||
++    !allowedHosts.has(hostname) ||
++    (parsed.port && parsed.port !== '443') ||
++    parsed.username ||
++    parsed.password ||
++    parsed.search ||
++    parsed.hash
++  ) {
++    throw new Error(
++      `PAYMENT_GATEWAY_BASE_URL must use an approved HTTPS ${gateway} gateway host without credentials, custom ports, query, or fragment.`
++    );
++  }
++
++  if (gateway === 'zibal') {
++    if (parsed.pathname !== '/' && parsed.pathname !== '') {
++      throw new Error('Zibal PAYMENT_GATEWAY_BASE_URL must be the gateway origin (https://gateway.zibal.ir).');
++    }
++    parsed.pathname = '';
++    return parsed;
++  }
++
++  if (parsed.pathname !== '/' && parsed.pathname !== '' && parsed.pathname !== '/pg/v4/payment') {
++    throw new Error('Zarinpal PAYMENT_GATEWAY_BASE_URL must be the API origin or /pg/v4/payment endpoint.');
+   }
++  parsed.pathname = '/pg/v4/payment';
+   return parsed;
+ }
+ 
+@@ -660,12 +662,15 @@
+     };
+   }
+ 
+-  const requestUrl = /\/pg\/v4\/payment$/i.test(cleanBase)
+-    ? `${cleanBase}/request.json`
+-    : `${cleanBase}/request.json`;
+-  const startPayBase = /\/pg\/v4\/payment$/i.test(cleanBase)
+-    ? `${origin}/pg/StartPay`
+-    : `${cleanBase}/StartPay`;
++  const requestUrl = `${cleanBase}/request.json`;
++  // Zarinpal's REST API host is not the browser checkout host. Always redirect
++  // customers to the payment-page host (use the sandbox host only when explicitly
++  // configured for sandbox gateway testing).
++  const startPayBase = params.gateway === 'zarinpal'
++    ? (params.gatewayUrl.hostname.toLowerCase().includes('sandbox')
++        ? 'https://sandbox.zarinpal.com/pg/StartPay'
++        : 'https://www.zarinpal.com/pg/StartPay')
++    : `${origin}/StartPay`;
+ 
+   const gwRes = await params.fetchFn(requestUrl, {
+     method: 'POST',
+@@ -693,6 +698,26 @@
+   };
+ }
+ 
++function buildGatewayCheckoutUrl(gateway: PaymentGatewayProvider, gatewayUrl: URL, authority: string): string {
++  const encodedAuthority = encodeURIComponent(authority);
++  if (gateway === 'zibal') {
++    return `${gatewayUrl.origin}/start/${encodedAuthority}`;
++  }
++  const checkoutBase = gatewayUrl.hostname.toLowerCase().includes('sandbox')
++    ? 'https://sandbox.zarinpal.com/pg/StartPay'
++    : 'https://www.zarinpal.com/pg/StartPay';
++  return `${checkoutBase}/${encodedAuthority}`;
++}
++
++function gatewayUrlForOrderCheckoutUrl(
++  gateway: PaymentGatewayProvider,
++  authority: string
++): string {
++  const configured = (process.env.PAYMENT_GATEWAY_BASE_URL || '').trim();
++  const gatewayUrl = resolveValidatedGatewayBaseUrl(configured, gateway);
++  return buildGatewayCheckoutUrl(gateway, gatewayUrl, authority);
++}
++
+ async function verifyLiveGatewayOrder(params: {
+   order: PaymentOrderRecord;
+   merchantId: string;
+@@ -786,6 +811,56 @@
+   adminLoginMax?: number;
+   paymentCreateMax?: number;
+   paymentVerifyMax?: number;
++  paymentCallbackMax?: number;
++  paymentWebhookMax?: number;
++}
++
++async function completePaymentWithEntitlements(
++  storage: StorageAdapter,
++  order: PaymentOrderRecord,
++  refId: string
++): Promise<{
++  order: PaymentOrderRecord;
++  user: UserProfile | null;
++  newlyUnlockedBadges: string[];
++} | null> {
++  const verifiedAt = new Date().toISOString();
++
++  // Sandbox orders are only marked for test inspection. They never touch learner
++  // entitlements, even if a test gateway reports success.
++  if (order.sandbox) {
++    const claimed = await storage.claimPendingPaymentOrderStatus({
++      orderId: order.orderId,
++      expectedAuthority: order.authority,
++      nextStatus: 'verified',
++      refId,
++      verifiedAt,
++    });
++    return claimed ? { order: claimed, user: null, newlyUnlockedBadges: [] } : null;
++  }
++
++  const [allRegions, allLevels] = await Promise.all([
++    storage.getRegions(),
++    storage.getLevels(),
++  ]);
++  let newlyUnlockedBadges: string[] = [];
++  const completion = await storage.completePaymentOrderWithUser({
++    orderId: order.orderId,
++    expectedAuthority: order.authority,
++    userId: order.userId,
++    refId,
++    verifiedAt,
++    applyEntitlements: (currentUser) => {
++      unlockEntitlementForSku({ regions: allRegions }, currentUser, order.skuId);
++      newlyUnlockedBadges = evaluateAndGrantBadges({ levels: allLevels }, currentUser, {
++        purchased: true,
++      });
++    },
++  });
++
++  return completion
++    ? { order: completion.order, user: completion.user, newlyUnlockedBadges }
++    : null;
+ }
+ 
+ export async function createServer(options?: {
+@@ -821,13 +896,10 @@
+     maxRequests:
+       options?.rateLimitOverrides?.loginMax ??
+       parsePositiveIntEnv('CODELAND_RATE_LIMIT_LOGIN_MAX', 15),
+-    keyGenerator: (req) => {
+-      const email =
+-        req.body && typeof (req.body as { email?: unknown }).email === 'string'
+-          ? (req.body as { email: string }).email.trim().toLowerCase()
+-          : '';
+-      return `${getClientIp(req)}:${email || 'unknown'}`;
+-    },
++    // Keep an IP-wide bucket as well as (not instead of) any edge-level
++    // account protection. Including the email in the sole key let an attacker
++    // bypass the limit by varying email addresses from the same IP.
++    keyGenerator: (req) => getClientIp(req),
+   });
+ 
+   const guestSessionRateLimiter = createRateLimiter({
+@@ -865,18 +937,31 @@
+     maxRequests:
+       options?.rateLimitOverrides?.paymentVerifyMax ??
+       parsePositiveIntEnv('CODELAND_RATE_LIMIT_PAYMENT_VERIFY_MAX', 30),
++    // Bucket by caller identity rather than a caller-controlled orderId or
++    // authority; otherwise changing those values bypasses the limiter.
+     keyGenerator: (req) => {
+-      const body = (req.body || {}) as { orderId?: unknown; authority?: unknown };
+-      const target =
+-        typeof body.orderId === 'string' && body.orderId.trim()
+-          ? body.orderId.trim()
+-          : typeof body.authority === 'string' && body.authority.trim()
+-            ? body.authority.trim()
+-            : 'unknown';
+-      return `${getClientIp(req)}:${target}`;
++      const bearer = extractBearerToken(req) || 'anon';
++      const tokenHash = crypto.createHash('sha256').update(bearer).digest('hex').slice(0, 12);
++      return `${getClientIp(req)}:${tokenHash}`;
+     },
+   });
+ 
++  const paymentCallbackRateLimiter = createRateLimiter({
++    name: 'payments_callback',
++    windowMs: rlWindowMs,
++    maxRequests:
++      options?.rateLimitOverrides?.paymentCallbackMax ??
++      parsePositiveIntEnv('CODELAND_RATE_LIMIT_PAYMENT_CALLBACK_MAX', 120),
++  });
++
++  const paymentWebhookRateLimiter = createRateLimiter({
++    name: 'payments_webhook',
++    windowMs: rlWindowMs,
++    maxRequests:
++      options?.rateLimitOverrides?.paymentWebhookMax ??
++      parsePositiveIntEnv('CODELAND_RATE_LIMIT_PAYMENT_WEBHOOK_MAX', 120),
++  });
++
+   app.use('/api', (req: Request, res: Response, next) => {
+     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+     res.setHeader('Vary', 'Origin');
+@@ -1217,7 +1302,7 @@
+     });
+   });
+ 
+-  app.get('/api/v1/admin/auth/session', (req: Request, res: Response) => {
++  app.get('/api/v1/admin/auth/session', asyncHandler(async (req: Request, res: Response) => {
+     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+     if (originHeader && !isOriginAllowed(req, originHeader)) {
+       res.status(403).json({ error: 'Forbidden. Cross-origin admin session check denied.' });
+@@ -1236,15 +1321,17 @@
+     }
+ 
+     const session = verifySignedAdminSession(req, configuredKey);
++    const revoked = session ? await storage.isAdminSessionJtiRevoked(session.jti) : false;
++    const activeSession = session && !revoked ? session : null;
+     res.json({
+       configured: true,
+-      authenticated: Boolean(session),
+-      csrfToken: session ? session.csrf : null,
+-      expiresAt: session ? new Date(session.exp).toISOString() : null,
++      authenticated: Boolean(activeSession),
++      csrfToken: activeSession ? activeSession.csrf : null,
++      expiresAt: activeSession ? new Date(activeSession.exp).toISOString() : null,
+     });
+-  });
++  }));
+ 
+-  app.post('/api/v1/admin/auth/logout', (req: Request, res: Response) => {
++  app.post('/api/v1/admin/auth/logout', asyncHandler(async (req: Request, res: Response) => {
+     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+     if (originHeader && !isOriginAllowed(req, originHeader)) {
+       res.status(403).json({ error: 'Forbidden. Cross-origin admin logout denied.' });
+@@ -1263,12 +1350,12 @@
+           res.status(403).json({ error: 'Forbidden. Missing or invalid X-CSRF-Token.' });
+           return;
+         }
+-        revokeAdminSessionJti(existing.jti, existing.exp);
++        await storage.revokeAdminSessionJti(existing.jti, new Date(existing.exp).toISOString());
+       }
+     }
+     res.setHeader('Set-Cookie', buildAdminSessionCookieHeader(req, '', 0));
+     res.json({ ok: true, authenticated: false });
+-  });
++  }));
+ 
+   // 1. Health check (verifies live database connectivity; returns 503 on failure)
+   app.get(
+@@ -1320,7 +1407,7 @@
+   app.patch(
+     '/api/v1/config',
+     asyncHandler(async (req: Request, res: Response) => {
+-      if (!requireAdminAuth(req, res)) return;
++      if (!(await requireAdminAuth(req, res, storage))) return;
+       const config = await storage.getConfig();
+       const body = (req.body || {}) as {
+         instagramHandle?: unknown;
+@@ -1455,7 +1542,7 @@
+   app.get(
+     '/api/v1/users',
+     asyncHandler(async (req: Request, res: Response) => {
+-      if (!requireAdminAuth(req, res)) return;
++      if (!(await requireAdminAuth(req, res, storage))) return;
+       const [allUsers, config] = await Promise.all([storage.listUsers(), storage.getConfig()]);
+       const users = allUsers.map((u) => buildUserResponse(u, config));
+       res.json({ users });
+@@ -2171,24 +2258,23 @@
+ 
+       const origin = getPublicOrigin(req);
+       const orderId = `ord_${crypto.randomBytes(6).toString('hex')}`;
++      const createdAt = new Date().toISOString();
++      const expiresAt = new Date(
++        Date.parse(createdAt) + getPaymentOrderTtlMinutes() * 60_000
++      ).toISOString();
+       const sandboxMode = (process.env.PAYMENT_GATEWAY_SANDBOX || 'true').toLowerCase() !== 'false';
+       const merchantId = (process.env.PAYMENT_GATEWAY_MERCHANT_ID || '').trim();
+       const rawGatewayBaseUrl = (process.env.PAYMENT_GATEWAY_BASE_URL || '').trim();
++      const liveMode = !sandboxMode && requestedGateway !== 'sandbox';
+ 
+-      let authority = `auth_${crypto.randomBytes(10).toString('hex')}`;
+-      let checkoutUrl = `${origin}/api/v1/payments/sandbox-checkout?orderId=${encodeURIComponent(
+-        orderId
+-      )}&authority=${encodeURIComponent(authority)}`;
+-      let usedSandbox = true;
+-
+-      if (!sandboxMode && requestedGateway !== 'sandbox') {
++      let gatewayUrl: URL | null = null;
++      if (liveMode) {
+         if (!merchantId) {
+           res.status(503).json({
+             error: 'Live payment gateway merchant credentials are not configured on server.',
+           });
+           return;
+         }
+-        let gatewayUrl: URL;
+         try {
+           gatewayUrl = resolveValidatedGatewayBaseUrl(rawGatewayBaseUrl, requestedGateway);
+         } catch (err) {
+@@ -2197,58 +2283,100 @@
+           });
+           return;
+         }
+-
+-        const callbackQuery = new URLSearchParams({ orderId });
+-        if (clientReturnUrl) {
+-          callbackQuery.set('returnUrl', clientReturnUrl);
+-        }
+-        const serverCallbackUrl = `${origin}/api/v1/payments/callback?${callbackQuery.toString()}`;
+-
+-        const liveInit = await createLiveGatewayOrder({
+-          gateway: requestedGateway,
+-          gatewayUrl,
+-          merchantId,
+-          orderId,
+-          userId: user.userId,
+-          skuId: requestedSku,
+-          amountToman: catalogItem.priceToman,
+-          titleFa: catalogItem.titleFa,
+-          serverCallbackUrl,
+-          fetchFn: gatewayFetch,
+-        });
+-
+-        if (!liveInit.ok) {
+-          res.status(liveInit.status).json({ error: liveInit.error });
+-          return;
+-        }
+-
+-        authority = liveInit.authority;
+-        checkoutUrl = liveInit.checkoutUrl;
+-        usedSandbox = false;
+       }
+ 
+-      const createdAt = new Date().toISOString();
+-      const expiresAt = new Date(
+-        Date.parse(createdAt) + getPaymentOrderTtlMinutes() * 60_000
+-      ).toISOString();
+-
+-      const order: PaymentOrderRecord = {
++      // Persist a durable order before contacting the payment provider. If the
++      // provider accepts the request but a later database write fails, the
++      // callback can reconcile the initializing order by its unguessable orderId
++      // and the provider-issued authority after independently verifying payment.
++      let order: PaymentOrderRecord = {
+         orderId,
+         userId: user.userId,
+         skuId: requestedSku,
+         amountToman: catalogItem.priceToman,
+         currency: 'IRT',
+-        gateway: usedSandbox ? 'sandbox' : requestedGateway,
+-        authority,
+-        checkoutUrl,
+-        status: 'pending',
+-        sandbox: usedSandbox,
++        gateway: liveMode ? requestedGateway : 'sandbox',
++        authority: liveMode ? `init_${orderId}` : `auth_${crypto.randomBytes(10).toString('hex')}`,
++        checkoutUrl: liveMode
++          ? ''
++          : `${origin}/api/v1/payments/sandbox-checkout?orderId=${encodeURIComponent(orderId)}`,
++        status: liveMode ? 'initializing' : 'pending',
++        sandbox: !liveMode,
+         refId: null,
+         createdAt,
+         verifiedAt: null,
+       };
++      if (!liveMode) {
++        order.checkoutUrl += `&authority=${encodeURIComponent(order.authority)}`;
++      }
+       await storage.createPaymentOrder(order);
+ 
++      if (liveMode && gatewayUrl) {
++        const callbackQuery = new URLSearchParams({ orderId });
++        if (clientReturnUrl) callbackQuery.set('returnUrl', clientReturnUrl);
++        const serverCallbackUrl = `${origin}/api/v1/payments/callback?${callbackQuery.toString()}`;
++
++        let liveInit: Awaited<ReturnType<typeof createLiveGatewayOrder>>;
++        try {
++          liveInit = await createLiveGatewayOrder({
++            gateway: requestedGateway,
++            gatewayUrl,
++            merchantId,
++            orderId,
++            userId: user.userId,
++            skuId: requestedSku,
++            amountToman: catalogItem.priceToman,
++            titleFa: catalogItem.titleFa,
++            serverCallbackUrl,
++            fetchFn: gatewayFetch,
++          });
++        } catch (err) {
++          // A transport timeout is ambiguous: the provider may have accepted the
++          // request even though the response did not reach us. Keep the durable
++          // order in `initializing` so a provider callback/webhook can reconcile
++          // it; do not mark it failed and risk losing a real customer payment.
++          res.status(502).json({
++            ok: false,
++            orderId,
++            providerOutcomeUnknown: true,
++            callbackRecoveryPending: true,
++            error: err instanceof Error ? err.message : 'Payment provider initialization outcome is unknown.',
++          });
++          return;
++        }
++
++        if (!liveInit.ok) {
++          await storage.updatePaymentOrder({ ...order, status: 'failed' });
++          res.status(liveInit.status).json({ error: liveInit.error });
++          return;
++        }
++
++        order = {
++          ...order,
++          authority: liveInit.authority,
++          checkoutUrl: liveInit.checkoutUrl,
++          status: 'pending',
++          sandbox: false,
++        };
++        try {
++          await storage.updatePaymentOrder(order);
++        } catch (err) {
++          // Provider initialization succeeded, but storing its authority failed.
++          // Return the URL so the customer can still complete the flow; the
++          // provider callback can repair the initializing record after verifying
++          // the authority with the provider. Never mark it paid in this branch.
++          res.status(503).json({
++            ok: false,
++            orderId,
++            checkoutUrl: liveInit.checkoutUrl,
++            paymentProviderInitialized: true,
++            callbackRecoveryPending: true,
++            error: 'Payment provider initialized the order, but the backend could not persist its authority. Do not create another order; continue only through the supplied checkout URL and provider callback.',
++          });
++          return;
++        }
++      }
++
+       res.status(201).json({
+         ok: true,
+         orderId: order.orderId,
+@@ -2282,6 +2410,7 @@
+ 
+   app.get(
+     '/api/v1/payments/callback',
++    paymentCallbackRateLimiter,
+     asyncHandler(async (req: Request, res: Response) => {
+       const orderId = typeof req.query.orderId === 'string' ? req.query.orderId.trim() : '';
+       const authority =
+@@ -2305,10 +2434,15 @@
+         res.status(404).json({ error: 'Payment order not found.' });
+         return;
+       }
+-      if (authority && order.authority !== authority) {
++      const recoveringInitialization = order.status === 'initializing' && !order.sandbox;
++      if (authority && order.authority !== authority && !recoveringInitialization) {
+         res.status(400).json({ error: 'Callback authority/trackId does not match order.' });
+         return;
+       }
++      if (recoveringInitialization && !authority) {
++        res.status(400).json({ error: 'Provider authority is required to recover this initializing payment order.' });
++        return;
++      }
+ 
+       let returnUrl: string | null = null;
+       try {
+@@ -2424,8 +2558,12 @@
+           return;
+         }
+ 
++        const providerAuthority = recoveringInitialization ? authority : order.authority;
++        const verificationOrder = recoveringInitialization
++          ? { ...order, authority: providerAuthority }
++          : order;
+         const liveVerify = await verifyLiveGatewayOrder({
+-          order,
++          order: verificationOrder,
+           merchantId,
+           gatewayUrl,
+           fetchFn: gatewayFetch,
+@@ -2453,13 +2591,25 @@
+         refId = liveVerify.refId;
+       }
+ 
+-      const claimed = await storage.claimPendingPaymentOrderStatus({
+-        orderId: order.orderId,
+-        expectedAuthority: order.authority,
+-        nextStatus: 'verified',
+-        refId,
+-        verifiedAt: new Date().toISOString(),
+-      });
++      let orderForCompletion = order;
++      if (recoveringInitialization) {
++        const recoveredAuthority = authority;
++        const recoveredOrder: PaymentOrderRecord = {
++          ...order,
++          authority: recoveredAuthority,
++          checkoutUrl: gatewayUrlForOrderCheckoutUrl(order.gateway, recoveredAuthority),
++          status: 'pending',
++          sandbox: false,
++        };
++        // Persist the provider authority only after independent provider
++        // verification. If this write fails, leave the durable order in
++        // initializing state so the PSP callback can safely retry.
++        await storage.updatePaymentOrder(recoveredOrder);
++        orderForCompletion = recoveredOrder;
++      }
++
++      const completion = await completePaymentWithEntitlements(storage, orderForCompletion, refId);
++      const claimed = completion?.order ?? null;
+ 
+       if (!claimed) {
+         const latest = (await storage.getPaymentOrderById(order.orderId)) ?? order;
+@@ -2483,20 +2633,6 @@
+         return;
+       }
+ 
+-      if (!claimed.sandbox) {
+-        const [user, allRegions, allLevels] = await Promise.all([
+-          storage.getUserById(claimed.userId),
+-          storage.getRegions(),
+-          storage.getLevels(),
+-        ]);
+-        if (user) {
+-          unlockEntitlementForSku({ regions: allRegions }, user, claimed.skuId);
+-          evaluateAndGrantBadges({ levels: allLevels }, user, { purchased: true });
+-          user.updatedAt = new Date().toISOString();
+-          await storage.saveUser(user);
+-        }
+-      }
+-
+       finalizeCallback(200, {
+         verified: true,
+         status: 'verified',
+@@ -2511,6 +2647,7 @@
+ 
+   app.post(
+     '/api/v1/payments/webhook',
++    paymentWebhookRateLimiter,
+     asyncHandler(async (req: Request, res: Response) => {
+       const webhookSecret = (process.env.PAYMENT_WEBHOOK_SECRET || '').trim();
+       if (!webhookSecret) {
+@@ -2569,10 +2706,15 @@
+         res.status(404).json({ error: 'Payment order not found.' });
+         return;
+       }
+-      if (authority && order.authority !== authority) {
++      const recoveringInitialization = order.status === 'initializing' && !order.sandbox;
++      if (authority && order.authority !== authority && !recoveringInitialization) {
+         res.status(400).json({ error: 'Webhook authority does not match orderId.' });
+         return;
+       }
++      if (recoveringInitialization && !authority) {
++        res.status(400).json({ error: 'Provider authority is required to recover this initializing payment order.' });
++        return;
++      }
+ 
+       if (order.status === 'verified') {
+         res.json({
+@@ -2635,8 +2777,12 @@
+           return;
+         }
+ 
++        const providerAuthority = recoveringInitialization ? authority : order.authority;
++        const verificationOrder = recoveringInitialization
++          ? { ...order, authority: providerAuthority }
++          : order;
+         const liveVerify = await verifyLiveGatewayOrder({
+-          order,
++          order: verificationOrder,
+           merchantId,
+           gatewayUrl,
+           fetchFn: gatewayFetch,
+@@ -2664,13 +2810,21 @@
+         refId = liveVerify.refId;
+       }
+ 
+-      const claimed = await storage.claimPendingPaymentOrderStatus({
+-        orderId: order.orderId,
+-        expectedAuthority: order.authority,
+-        nextStatus: 'verified',
+-        refId,
+-        verifiedAt: new Date().toISOString(),
+-      });
++      let orderForCompletion = order;
++      if (recoveringInitialization) {
++        const recoveredOrder: PaymentOrderRecord = {
++          ...order,
++          authority,
++          checkoutUrl: gatewayUrlForOrderCheckoutUrl(order.gateway, authority),
++          status: 'pending',
++          sandbox: false,
++        };
++        await storage.updatePaymentOrder(recoveredOrder);
++        orderForCompletion = recoveredOrder;
++      }
++
++      const completion = await completePaymentWithEntitlements(storage, orderForCompletion, refId);
++      const claimed = completion?.order ?? null;
+ 
+       if (!claimed) {
+         const latest = (await storage.getPaymentOrderById(order.orderId)) ?? order;
+@@ -2688,20 +2842,6 @@
+         return;
+       }
+ 
+-      if (!claimed.sandbox) {
+-        const [user, allRegions, allLevels] = await Promise.all([
+-          storage.getUserById(claimed.userId),
+-          storage.getRegions(),
+-          storage.getLevels(),
+-        ]);
+-        if (user) {
+-          unlockEntitlementForSku({ regions: allRegions }, user, claimed.skuId);
+-          evaluateAndGrantBadges({ levels: allLevels }, user, { purchased: true });
+-          user.updatedAt = new Date().toISOString();
+-          await storage.saveUser(user);
+-        }
+-      }
+-
+       res.json({
+         ok: true,
+         verified: true,
+@@ -2797,11 +2937,7 @@
+         return;
+       }
+ 
+-      const [config, allRegions, allLevels] = await Promise.all([
+-        storage.getConfig(),
+-        storage.getRegions(),
+-        storage.getLevels(),
+-      ]);
++      const config = await storage.getConfig();
+ 
+       // Replay guard: already verified orders return current state without duplicate grants
+       if (order.status === 'verified') {
+@@ -2827,6 +2963,14 @@
+         });
+         return;
+       }
++      if (order.status === 'initializing') {
++        res.status(409).json({
++          verified: false,
++          error: 'Payment provider initialization is still being reconciled. Retry after the provider callback updates the order.',
++          order,
++        });
++        return;
++      }
+ 
+       if (isPaymentOrderExpired(order)) {
+         const expiredOrder =
+@@ -2908,18 +3052,18 @@
+         refId = liveVerify.refId;
+       }
+ 
+-      const claimedOrder = await storage.claimPendingPaymentOrderStatus({
+-        orderId: order.orderId,
+-        expectedAuthority: order.authority,
+-        nextStatus: 'verified',
+-        refId,
+-        verifiedAt: new Date().toISOString(),
+-      });
++      const completion = await completePaymentWithEntitlements(storage, order, refId);
++      const claimedOrder = completion?.order ?? null;
++      const responseUser = completion?.user ?? user;
+ 
+       if (!claimedOrder) {
+         const latestOrder = await storage.getPaymentOrderById(order.orderId);
+         if (latestOrder?.status === 'verified') {
+-          const ent = getEffectiveEntitlements(user);
++          // Another concurrent verification may have committed between this
++          // request's initial user read and the order claim. Reload before
++          // returning entitlements so the idempotent response is not stale.
++          const latestUser = (await storage.getUserById(user.userId)) ?? responseUser;
++          const ent = getEffectiveEntitlements(latestUser);
+           res.json({
+             verified: true,
+             idempotentReplay: true,
+@@ -2928,7 +3072,7 @@
+             order: latestOrder,
+             entitlements: ent,
+             newlyUnlockedBadges: [],
+-            user: buildUserResponse(user, config),
++            user: buildUserResponse(latestUser, config),
+           });
+           return;
+         }
+@@ -2941,24 +3085,15 @@
+       }
+ 
+       // Sandbox isolation: sandbox payment endpoints can NEVER grant production entitlements.
+-      let newlyUnlockedBadges: string[] = [];
+-      if (!claimedOrder.sandbox) {
+-        unlockEntitlementForSku({ regions: allRegions }, user, claimedOrder.skuId);
+-        newlyUnlockedBadges = evaluateAndGrantBadges({ levels: allLevels }, user, {
+-          purchased: true,
+-        });
+-        user.updatedAt = new Date().toISOString();
+-        await storage.saveUser(user);
+-      }
+-
+-      const ent = getEffectiveEntitlements(user);
++      const newlyUnlockedBadges = completion?.newlyUnlockedBadges ?? [];
++      const ent = getEffectiveEntitlements(responseUser);
+ 
+       trackMatomoEventAsync({
+         category: 'Monetization',
+         action: claimedOrder.sandbox ? 'psp_sandbox_payment_checked' : 'psp_payment_verified',
+         name: `${claimedOrder.gateway}_${claimedOrder.skuId}`,
+         value: claimedOrder.amountToman,
+-        userId: user.userId,
++        userId: responseUser.userId,
+         screenPath: '/store/checkout',
+         ...extractClientMetadata(req),
+       });
+@@ -2977,7 +3112,7 @@
+         order: claimedOrder,
+         entitlements: ent,
+         newlyUnlockedBadges,
+-        user: buildUserResponse(user, config),
++        user: buildUserResponse(responseUser, config),
+       });
+     })
+   );
+@@ -2986,7 +3121,7 @@
+   app.post(
+     '/api/v1/admin/levels',
+     asyncHandler(async (req: Request, res: Response) => {
+-      if (!requireAdminAuth(req, res)) return;
++      if (!(await requireAdminAuth(req, res, storage))) return;
+       const body = (req.body || {}) as Partial<LevelRecord>;
+       const allRegions = await storage.getRegions();
+       if (!body.regionId || !allRegions.some((r) => r.id === body.regionId)) {
+@@ -3048,7 +3183,7 @@
+   app.put(
+     '/api/v1/admin/levels/:levelId',
+     asyncHandler(async (req: Request, res: Response) => {
+-      if (!requireAdminAuth(req, res)) return;
++      if (!(await requireAdminAuth(req, res, storage))) return;
+       const levelId = String(req.params.levelId || '');
+       const existing = await storage.getLevelById(levelId);
+       if (!existing) {
+@@ -3084,7 +3219,7 @@
+   app.delete(
+     '/api/v1/admin/levels/:levelId',
+     asyncHandler(async (req: Request, res: Response) => {
+-      if (!requireAdminAuth(req, res)) return;
++      if (!(await requireAdminAuth(req, res, storage))) return;
+       const levelId = String(req.params.levelId || '');
+       const target = await storage.getLevelById(levelId);
+       if (!target) {
+@@ -3104,7 +3239,7 @@
+   app.post(
+     '/api/v1/admin/daily-tips',
+     asyncHandler(async (req: Request, res: Response) => {
+-      if (!requireAdminAuth(req, res)) return;
++      if (!(await requireAdminAuth(req, res, storage))) return;
+       const body = (req.body || {}) as Partial<DailyTipRecord>;
+       if (!body.titleFa?.trim() || !body.tipFa?.trim() || !body.codeSnippet?.trim()) {
+         res.status(400).json({ error: 'titleFa, tipFa, and codeSnippet are required.' });
+@@ -3160,42 +3295,21 @@
+ 
+   app.get(
+     ['/codeland-backend-phase1.zip', '/api/v1/backend/download.zip'],
+-    (_req: Request, res: Response) => {
+-      const filePath = path.join(__dirname, 'public', 'codeland-backend-phase1.zip');
++    asyncHandler(async (req: Request, res: Response) => {
++      // This archive contains backend source code; never publish it anonymously.
++      if (!(await requireAdminAuth(req, res, storage))) return;
++      const filePath = path.join(__dirname, 'private', 'exports', 'codeland-backend-phase1.zip');
+       if (!fs.existsSync(filePath)) {
+         res.status(404).json({ error: 'Backend export archive (.zip) not found.' });
+         return;
+       }
+       res.setHeader('Content-Type', 'application/zip');
+       res.download(filePath, 'codeland-backend-phase1.zip');
+-    }
++    })
+   );
+ 
+-  app.get(
+-    ['/codeland-modified-review-package.zip', '/api/v1/backend/review-download.zip'],
+-    (_req: Request, res: Response) => {
+-      const filePath = path.join(__dirname, 'public', 'codeland-modified-review-package.zip');
+-      if (!fs.existsSync(filePath)) {
+-        res.status(404).json({ error: 'Modified backend review package (.zip) not found.' });
+-        return;
+-      }
+-      res.setHeader('Content-Type', 'application/zip');
+-      res.download(filePath, 'codeland-modified-review-package.zip');
+-    }
+-  );
+-
+-  app.get(
+-    ['/codeland-android-review-package.zip', '/api/v1/android/review-download.zip'],
+-    (_req: Request, res: Response) => {
+-      const filePath = path.join(__dirname, 'public', 'codeland-android-review-package.zip');
+-      if (!fs.existsSync(filePath)) {
+-        res.status(404).json({ error: 'Android review package (.zip) not found.' });
+-        return;
+-      }
+-      res.setHeader('Content-Type', 'application/zip');
+-      res.download(filePath, 'codeland-android-review-package.zip');
+-    }
+-  );
++  // Temporary AI Studio review archives are intentionally not exposed by the API.
++  // Transfer review packages out-of-band and delete them from the deployed public/ directory.
+ 
+   // 13. Matomo Server-Side Analytics
+   app.get('/api/v1/analytics/status', (_req: Request, res: Response) => {
+@@ -4024,13 +4138,6 @@
+         0
+       );
+ 
+-      let dbLogicSource = '';
+-      try {
+-        dbLogicSource = fs.readFileSync(path.join(__dirname, 'server', 'db.ts'), 'utf8');
+-      } catch {
+-        dbLogicSource = '// server/db.ts not readable in this runtime';
+-      }
+-
+       const sections = [
+         '====================================================================',
+         'CODELAND — COMPLETE CURRICULUM & LEARNING ENGINE EXPORT (SCHEMA v3)',
+@@ -4057,8 +4164,8 @@
+         '## 4. SPACED REPETITION (SM-2 LITE) CONCEPT CATALOG',
+         JSON.stringify(CONCEPT_CATALOG, null, 2),
+         '',
+-        '## 5. BACKEND LEARNING ENGINE LOGIC (server/db.ts)',
+-        dbLogicSource,
++        '## 5. BACKEND LEARNING ENGINE',
++        'The learning engine is implemented server-side. Its source code is not included in this public curriculum export.',
+         '',
+         '## 6. BACKEND API ENDPOINTS (server/openapi.ts)',
+         JSON.stringify(API_ENDPOINT_DOCS, null, 2),
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/src/App.tsx /mnt/data/codeland_review_work/backend/src/App.tsx
+--- /mnt/data/codeland_review_work/backend_original/src/App.tsx	2026-12-06 11:09:58.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/src/App.tsx	2026-12-06 11:46:07.285046829 +0000
+@@ -475,24 +475,6 @@
+                   <Download className="w-3.5 h-3.5 text-emerald-600" />
+                   <span>Android Kotlin UI (.zip)</span>
+                 </a>
+-                <a
+-                  href="/codeland-modified-review-package.zip"
+-                  download="codeland-modified-review-package.zip"
+-                  onClick={() => setExportOpen(false)}
+-                  className="flex items-center gap-2 px-3.5 py-2 text-slate-700 hover:bg-slate-50 border-t border-slate-100"
+-                >
+-                  <Download className="w-3.5 h-3.5 text-indigo-600" />
+-                  <span>Backend Review Package (.zip)</span>
+-                </a>
+-                <a
+-                  href="/codeland-android-review-package.zip"
+-                  download="codeland-android-review-package.zip"
+-                  onClick={() => setExportOpen(false)}
+-                  className="flex items-center gap-2 px-3.5 py-2 text-slate-700 hover:bg-slate-50"
+-                >
+-                  <Download className="w-3.5 h-3.5 text-indigo-600" />
+-                  <span>Android Review Package (.zip)</span>
+-                </a>
+               </div>
+             )}
+           </div>
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/src/db/schema.ts /mnt/data/codeland_review_work/backend/src/db/schema.ts
+--- /mnt/data/codeland_review_work/backend_original/src/db/schema.ts	2026-12-06 11:07:58.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/src/db/schema.ts	2026-12-06 11:31:49.481193836 +0000
+@@ -166,6 +166,17 @@
+   ]
+ );
+ 
++// Shared across Cloud Run instances so admin logout revocation is not process-local.
++export const adminSessionRevocations = pgTable(
++  'admin_session_revocations',
++  {
++    jti: text('jti').primaryKey(),
++    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
++    revokedAt: timestamp('revoked_at', { withTimezone: true }).defaultNow().notNull(),
++  },
++  (table) => [index('admin_session_revocations_expires_at_idx').on(table.expiresAt)]
++);
++
+ export const userCompletedLevels = pgTable(
+   'user_completed_levels',
+   {
+diff -ruN '--exclude=CHANGES.diff' /mnt/data/codeland_review_work/backend_original/src/shared/codelandTypes.ts /mnt/data/codeland_review_work/backend/src/shared/codelandTypes.ts
+--- /mnt/data/codeland_review_work/backend_original/src/shared/codelandTypes.ts	2026-12-06 11:07:58.000000000 +0000
++++ /mnt/data/codeland_review_work/backend/src/shared/codelandTypes.ts	2026-12-06 11:41:47.070535926 +0000
+@@ -13,7 +13,7 @@
+   | 'streak_shield';
+ 
+ export type PaymentGatewayProvider = 'zarinpal' | 'zibal' | 'sandbox';
+-export type PaymentOrderStatus = 'pending' | 'verified' | 'failed';
++export type PaymentOrderStatus = 'initializing' | 'pending' | 'granting_entitlements' | 'verified' | 'failed';
+ 
+ export interface QuizQuestion {
+   id: string;

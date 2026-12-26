@@ -1,0 +1,8 @@
+{
+  "name": "Code Land Backend — سرزمین کد",
+  "description": "Production REST API, curriculum CMS, progress/XP/streak engine, Cafe Bazaar & Myket IAP verification, and Kotlin Android integration kit for Code Land (سرزمین کد).",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
