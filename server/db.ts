@@ -474,13 +474,28 @@ export function verifyGuestRecoveryToken(token: string, expectedHash: string): b
 
 export function sanitizeUserForResponse(user: UserProfile) {
   syncUserEntitlementFlags(user);
-  const { passwordHash: _omitted, learningState, ...safe } = user;
+
+  const {
+    passwordHash: _omitted,
+    googleSubject,
+    learningState,
+    ...safe
+  } = user;
+
+  const googleLinked = Boolean(googleSubject?.trim());
+
   if (!learningState) {
-    return safe;
+    return {
+      ...safe,
+      googleLinked,
+    };
   }
+
   const { securityMeta: _secOmitted, ...cleanLearningState } = learningState;
+
   return {
     ...safe,
+    googleLinked,
     learningState: cleanLearningState,
   };
 }

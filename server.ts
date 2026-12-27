@@ -395,6 +395,8 @@ async function verifyGoogleIdentityToken(
   };
 }
 
+export type GoogleIdTokenVerifier = typeof verifyGoogleIdentityToken;
+
 async function resolveUserFromBearer(req: Request, storage: StorageAdapter) {
   const token = extractBearerToken(req);
   if (!token) return null;
@@ -892,6 +894,7 @@ export async function createServer(options?: {
   skipFrontendMiddleware?: boolean;
   postgresAdapter?: PostgresStorageAdapter;
   gatewayFetch?: typeof fetch;
+  googleIdTokenVerifier?: GoogleIdTokenVerifier;
   rateLimitOverrides?: ServerRateLimitOverrides;
 }) {
   if (options?.postgresAdapter && !(options.postgresAdapter instanceof PostgresStorageAdapter)) {
@@ -899,6 +902,8 @@ export async function createServer(options?: {
   }
   const storage: StorageAdapter = options?.postgresAdapter ?? getStorage();
   const gatewayFetch: typeof fetch = options?.gatewayFetch ?? fetch;
+  const googleIdTokenVerifier =
+    options?.googleIdTokenVerifier ?? verifyGoogleIdentityToken;
   const connectionInfo = await storage.verifyConnection();
   const app = express();
   app.set('trust proxy', 1);
@@ -1065,14 +1070,14 @@ export async function createServer(options?: {
 
       let identity: Awaited<ReturnType<typeof verifyGoogleIdentityToken>>;
       try {
-        identity = await verifyGoogleIdentityToken(idToken, audience);
+        identity = await googleIdTokenVerifier(idToken, audience);
       } catch {
         res.status(401).json({ error: 'Google ID token is invalid, expired, or not issued for this app.' });
         return;
       }
 
       if (
-        resolved.user.email &&
+        resolved.user.googleSubject &&
         resolved.user.googleSubject !== identity.subject
       ) {
         res.status(409).json({
@@ -1138,7 +1143,7 @@ export async function createServer(options?: {
 
       let identity: Awaited<ReturnType<typeof verifyGoogleIdentityToken>>;
       try {
-        identity = await verifyGoogleIdentityToken(idToken, audience);
+        identity = await googleIdTokenVerifier(idToken, audience);
       } catch {
         res.status(401).json({ error: 'Google ID token is invalid, expired, or not issued for this app.' });
         return;

@@ -22,7 +22,11 @@ import {
   users,
   userUnlockedRegions,
 } from '../../src/db/schema.ts';
-import { createServer, type ServerRateLimitOverrides } from '../../server.ts';
+import {
+  createServer,
+  type GoogleIdTokenVerifier,
+  type ServerRateLimitOverrides,
+} from '../../server.ts';
 import { createDefaultUser, hashPassword } from '../db.ts';
 import { createInitialDatabase } from '../seedData.ts';
 import { PostgresStorageAdapter } from '../storage/PostgresStorageAdapter.ts';
@@ -38,6 +42,7 @@ interface UserRow {
   userId: string;
   deviceId: string;
   email: string | null;
+  googleSubject: string | null;
   passwordHash: string | null;
   displayName: string;
   xp: number;
@@ -184,6 +189,7 @@ function createFullSecurityDbHarness() {
           if (qSql.includes('"quiz_questions"."level_id" = $1')) return row.levelId === params[0];
           if (qSql.includes('"users"."user_id" = $1')) return row.userId === params[0];
           if (qSql.includes('"users"."device_id" = $1')) return row.deviceId === params[0];
+          if (qSql.includes('"users"."google_subject" = $1')) return row.googleSubject === params[0];
           if (qSql.includes('lower(trim(')) {
             return String(row.email || '').trim().toLowerCase() === String(params[0]).toLowerCase();
           }
@@ -207,16 +213,21 @@ function createFullSecurityDbHarness() {
           return true;
         });
         return {
-          limit: async (n: number) => filtered.slice(0, n),
-          orderBy: async () => filtered,
+          limit: (n: number) => makeQueryResult(filtered.slice(0, n)),
+          // The in-memory harness is sequential; this preserves Drizzle's query chain,
+          // but does not simulate PostgreSQL row-lock concurrency.
+          for: (_strength?: string) => makeQueryResult(filtered),
+          orderBy: () => makeQueryResult(filtered),
           then: (
             onFulfilled?: ((v: T[]) => unknown) | null,
             onRejected?: ((r: unknown) => unknown) | null
           ) => Promise.resolve(filtered).then(onFulfilled, onRejected),
         };
       },
-      orderBy: async () => rows,
-      limit: async (n: number) => rows.slice(0, n),
+      orderBy: () => makeQueryResult(rows),
+      limit: (n: number) => makeQueryResult(rows.slice(0, n)),
+      // No-op row-lock compatibility for the isolated, sequential test harness.
+      for: (_strength?: string) => makeQueryResult(rows),
       then: (
         onFulfilled?: ((v: T[]) => unknown) | null,
         onRejected?: ((r: unknown) => unknown) | null
@@ -610,6 +621,7 @@ function createFullSecurityDbHarness() {
         userId: user.userId,
         deviceId: user.deviceId,
         email: user.email ?? null,
+        googleSubject: user.googleSubject ?? null,
         passwordHash: user.passwordHash ?? null,
         displayName: user.displayName,
         xp: user.xp,
@@ -701,6 +713,7 @@ async function startServerWithEnv(
   envOverrides: Record<string, string | undefined>,
   serverOptions?: {
     gatewayFetch?: typeof fetch;
+    googleIdTokenVerifier?: GoogleIdTokenVerifier;
     rateLimitOverrides?: ServerRateLimitOverrides;
   }
 ): Promise<{ server: http.Server; baseUrl: string; restoreEnv: () => void }> {
@@ -718,6 +731,9 @@ async function startServerWithEnv(
     skipFrontendMiddleware: true,
     postgresAdapter: adapter,
     ...(serverOptions?.gatewayFetch ? { gatewayFetch: serverOptions.gatewayFetch } : {}),
+    ...(serverOptions?.googleIdTokenVerifier
+      ? { googleIdTokenVerifier: serverOptions.googleIdTokenVerifier }
+      : {}),
     ...(serverOptions?.rateLimitOverrides
       ? { rateLimitOverrides: serverOptions.rateLimitOverrides }
       : {}),
@@ -778,6 +794,112 @@ async function runSecuritySuite() {
   });
 
   const adapter = new TestablePostgresAdapter(harness.dbClient);
+
+  // Dedicated password account for isolated Google linking regression tests.
+  const googleUser = createDefaultUser('sec_google_user', 'Google Owner', {
+    email: 'google.owner@example.com',
+    passwordHash: hashPassword('GoogleOwnerPass#123'),
+  });
+
+  googleUser.xp = 875;
+  googleUser.streakDays = 14;
+  googleUser.bestStreakDays = 21;
+  googleUser.completedLevelIds = ['html_lvl_1', 'html_lvl_2'];
+  googleUser.unlockedRegionIds = ['html_island', 'css_plains'];
+  googleUser.settings = {
+    ...googleUser.settings,
+    dailyReminderEnabled: true,
+    reminderHour: 20,
+    reminderMinute: 30,
+  };
+
+  if (!googleUser.learningState) {
+    throw new Error('Expected default learningState for Google test account.');
+  }
+
+  googleUser.learningState.hearts = 4;
+  googleUser.learningState.dailyXpGoal = 100;
+  googleUser.learningState.streakFreezes = 3;
+  googleUser.learningState.completedExerciseIds = ['ex_google_1', 'ex_google_2'];
+  googleUser.learningState.securityMeta = {
+    ...googleUser.learningState.securityMeta,
+    guestRecoveryBoundByClient: true,
+    guestRecoveryHash: 'google_test_recovery_hash_keep',
+    recoveryIssuedAt: '2026-06-01T10:00:00.000Z',
+  };
+
+  await adapter.saveUser(googleUser);
+
+  // Mock only Google token verification. No external Google requests are made.
+  const googleTokenClaims = new Map<
+    string,
+    {
+      subject: string;
+      email: string;
+      emailVerified: boolean;
+      displayName?: string;
+    }
+  >();
+
+  const googleIdTokenVerifier: GoogleIdTokenVerifier = async (idToken, audience) => {
+    if (audience !== 'test-google-web-client-id') {
+      throw new Error('Unexpected Google test audience.');
+    }
+
+    const claims = googleTokenClaims.get(idToken);
+    if (
+      !claims ||
+      !claims.subject ||
+      !claims.email ||
+      claims.emailVerified !== true
+    ) {
+      throw new Error('Invalid or unverified test Google identity.');
+    }
+
+    return {
+      subject: claims.subject,
+      email: claims.email.trim().toLowerCase(),
+      ...(claims.displayName ? { displayName: claims.displayName } : {}),
+    };
+  };
+
+  googleTokenClaims.set('test_google_owner', {
+    subject: 'google-subject-password-owner',
+    email: 'google.owner@example.com',
+    emailVerified: true,
+    displayName: 'Google Owner',
+  });
+
+  googleTokenClaims.set('test_google_email_match_unlinked', {
+    subject: 'google-subject-unlinked-email',
+    email: 'seca@example.com',
+    emailVerified: true,
+  });
+
+  googleTokenClaims.set('test_google_unverified', {
+    subject: 'google-subject-unverified',
+    email: 'google.owner@example.com',
+    emailVerified: false,
+  });
+
+  googleTokenClaims.set('test_google_subject_collision', {
+    subject: 'google-subject-password-owner',
+    email: 'secb@example.com',
+    emailVerified: true,
+  });
+
+  googleTokenClaims.set('test_google_different_subject', {
+    subject: 'google-subject-different-owner',
+    email: 'google.owner@example.com',
+    emailVerified: true,
+  });
+
+  googleTokenClaims.set('test_google_owner_changed_email', {
+    subject: 'google-subject-password-owner',
+    email: 'google.owner.new@example.com',
+    emailVerified: true,
+  });
+
   const ADMIN_SECRET = 'codeland_test_admin_secret_998877';
 
   // Phase 1: Fail-closed admin behavior when CODELAND_ADMIN_API_KEY is unset
@@ -829,11 +951,19 @@ async function runSecuritySuite() {
   }
 
   // Phase 2: Main security matrix with CODELAND_ADMIN_API_KEY set
-  const srv = await startServerWithEnv(adapter, {
-    CODELAND_ADMIN_API_KEY: ADMIN_SECRET,
-    CODELAND_GUEST_RECOVERY_POLICY: 'compatible',
-    IAP_SANDBOX: 'true',
-  });
+  const srv = await startServerWithEnv(
+    adapter,
+    {
+      CODELAND_ADMIN_API_KEY: ADMIN_SECRET,
+      CODELAND_GUEST_RECOVERY_POLICY: 'compatible',
+      IAP_SANDBOX: 'true',
+      GOOGLE_WEB_CLIENT_ID: 'test-google-web-client-id',
+    },
+    {
+      googleIdTokenVerifier,
+      rateLimitOverrides: { loginMax: 100 },
+    }
+  );
 
   try {
     // Obtain live tokens for userA & userB via /auth/login
@@ -852,6 +982,210 @@ async function runSecuritySuite() {
     });
     assert.equal(loginB.status, 200);
     const tokenB = ((await loginB.json()) as { token: string }).token;
+
+    // Google authentication regression tests.
+    console.log('[sec-test] Checking Google identity linking, login, conflicts, and data preservation...');
+    {
+      // Matching email alone must not recover or link an existing password account.
+      const emailOnlyLogin = await fetch(`${srv.baseUrl}/api/v1/auth/google/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: 'test_google_email_match_unlinked' }),
+      });
+      assert.equal(emailOnlyLogin.status, 404);
+
+      const userAAfterEmailOnlyAttempt = await adapter.getUserById(userA.userId);
+      assert.equal(userAAfterEmailOnlyAttempt?.googleSubject, undefined);
+
+      // Unverified Google email must be rejected.
+      const unverifiedLogin = await fetch(`${srv.baseUrl}/api/v1/auth/google/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: 'test_google_unverified' }),
+      });
+      assert.equal(unverifiedLogin.status, 401);
+
+      const missingBearerLink = await fetch(`${srv.baseUrl}/api/v1/auth/google/link`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: 'test_google_owner' }),
+      });
+      assert.equal(missingBearerLink.status, 401);
+
+      // Authenticate the existing password account before linking Google.
+      const ownerPasswordLogin = await fetch(`${srv.baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'google.owner@example.com',
+          password: 'GoogleOwnerPass#123',
+        }),
+      });
+      assert.equal(ownerPasswordLogin.status, 200);
+
+      const ownerToken = ((await ownerPasswordLogin.json()) as { token: string }).token;
+
+      const linkResponse = await fetch(`${srv.baseUrl}/api/v1/auth/google/link`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({ idToken: 'test_google_owner' }),
+      });
+
+      assert.equal(linkResponse.status, 200);
+      const linkJson = (await linkResponse.json()) as {
+        linked: boolean;
+        token: string;
+        user: {
+          userId: string;
+          email?: string;
+          googleLinked: boolean;
+          passwordHash?: unknown;
+          googleSubject?: unknown;
+          xp: number;
+          streakDays: number;
+          bestStreakDays: number;
+          completedLevelIds: string[];
+          unlockedRegionIds: string[];
+          settings: typeof googleUser.settings;
+          learningState?: {
+            hearts?: number;
+            dailyXpGoal?: number;
+            streakFreezes?: number;
+            completedExerciseIds?: string[];
+            securityMeta?: unknown;
+          };
+        };
+      };
+
+      assert.equal(linkJson.linked, true);
+      assert.ok(linkJson.token);
+      assert.equal(linkJson.user.userId, googleUser.userId);
+      assert.equal(linkJson.user.email, 'google.owner@example.com');
+      assert.equal(linkJson.user.googleLinked, true);
+
+      // Internal credentials and Google subject must never appear in API responses.
+      assert.equal(linkJson.user.passwordHash, undefined);
+      assert.equal(linkJson.user.googleSubject, undefined);
+      assert.equal(linkJson.user.learningState?.securityMeta, undefined);
+
+      // Existing account progress must remain unchanged.
+      assert.equal(linkJson.user.xp, 875);
+      assert.equal(linkJson.user.streakDays, 14);
+      assert.equal(linkJson.user.bestStreakDays, 21);
+      assert.deepEqual(linkJson.user.completedLevelIds, ['html_lvl_1', 'html_lvl_2']);
+      assert.deepEqual(linkJson.user.unlockedRegionIds, ['html_island', 'css_plains']);
+      assert.deepEqual(linkJson.user.settings, googleUser.settings);
+      assert.equal(linkJson.user.learningState?.hearts, 4);
+      assert.equal(linkJson.user.learningState?.dailyXpGoal, 100);
+      assert.equal(linkJson.user.learningState?.streakFreezes, 3);
+      assert.deepEqual(
+        linkJson.user.learningState?.completedExerciseIds,
+        ['ex_google_1', 'ex_google_2']
+      );
+      assert.equal(
+        JSON.stringify(linkJson).includes('google-subject-password-owner'),
+        false
+      );
+
+      // Verify the actual stored PostgreSQL-shaped profile.
+      const storedGoogleUser = await adapter.getUserById(googleUser.userId);
+      assert.equal(storedGoogleUser?.googleSubject, 'google-subject-password-owner');
+      assert.equal(storedGoogleUser?.passwordHash, googleUser.passwordHash);
+      assert.equal(storedGoogleUser?.xp, 875);
+      assert.equal(storedGoogleUser?.streakDays, 14);
+      assert.equal(storedGoogleUser?.bestStreakDays, 21);
+      assert.deepEqual(storedGoogleUser?.completedLevelIds, ['html_lvl_1', 'html_lvl_2']);
+      assert.deepEqual(storedGoogleUser?.unlockedRegionIds, ['html_island', 'css_plains']);
+      assert.equal(
+        storedGoogleUser?.learningState?.securityMeta?.guestRecoveryBoundByClient,
+        true
+      );
+      assert.equal(
+        storedGoogleUser?.learningState?.securityMeta?.guestRecoveryHash,
+        'google_test_recovery_hash_keep'
+      );
+
+      // Password login must continue working after Google is linked.
+      const passwordLoginAfterLink = await fetch(`${srv.baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'google.owner@example.com',
+          password: 'GoogleOwnerPass#123',
+        }),
+      });
+      assert.equal(passwordLoginAfterLink.status, 200);
+      const passwordAfterJson = (await passwordLoginAfterLink.json()) as {
+        user: { userId: string; googleLinked: boolean; passwordHash?: unknown; googleSubject?: unknown };
+      };
+      assert.equal(passwordAfterJson.user.userId, googleUser.userId);
+      assert.equal(passwordAfterJson.user.googleLinked, true);
+      assert.equal(passwordAfterJson.user.passwordHash, undefined);
+      assert.equal(passwordAfterJson.user.googleSubject, undefined);
+
+      // Subsequent Google login must identify the account by the dedicated subject column.
+      const googleLogin = await fetch(`${srv.baseUrl}/api/v1/auth/google/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: 'test_google_owner' }),
+      });
+      assert.equal(googleLogin.status, 200);
+
+      const googleLoginJson = (await googleLogin.json()) as {
+        user: { userId: string; googleLinked: boolean; googleSubject?: unknown; passwordHash?: unknown };
+      };
+      assert.equal(googleLoginJson.user.userId, googleUser.userId);
+      assert.equal(googleLoginJson.user.googleLinked, true);
+      assert.equal(googleLoginJson.user.googleSubject, undefined);
+      assert.equal(googleLoginJson.user.passwordHash, undefined);
+
+      // A second CodeLand account cannot claim an already-owned Google subject.
+      const subjectConflict = await fetch(`${srv.baseUrl}/api/v1/auth/google/link`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenB}`,
+        },
+        body: JSON.stringify({ idToken: 'test_google_subject_collision' }),
+      });
+      assert.equal(subjectConflict.status, 409);
+
+      const userBAfterConflict = await adapter.getUserById(userB.userId);
+      assert.equal(userBAfterConflict?.googleSubject, undefined);
+
+      // An already-linked CodeLand account cannot switch to another Google identity.
+      const differentSubjectLink = await fetch(`${srv.baseUrl}/api/v1/auth/google/link`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({ idToken: 'test_google_different_subject' }),
+      });
+      assert.equal(differentSubjectLink.status, 409);
+
+      const ownerAfterConflict = await adapter.getUserById(googleUser.userId);
+      assert.equal(ownerAfterConflict?.googleSubject, 'google-subject-password-owner');
+
+      // A changed Google email does not change the stable subject-to-account mapping.
+      const changedEmailLogin = await fetch(`${srv.baseUrl}/api/v1/auth/google/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: 'test_google_owner_changed_email' }),
+      });
+      assert.equal(changedEmailLogin.status, 200);
+
+      const changedEmailJson = (await changedEmailLogin.json()) as {
+        user: { userId: string; email?: string };
+      };
+      assert.equal(changedEmailJson.user.userId, googleUser.userId);
+      assert.equal(changedEmailJson.user.email, 'google.owner@example.com');
+
+      console.log('[sec-test]   PASS Google authentication regression tests');
+    }
 
     // Logout revokedToken so it is genuinely revoked
     const logoutRevoked = await fetch(`${srv.baseUrl}/api/v1/auth/logout`, {
@@ -1151,7 +1485,7 @@ async function runSecuritySuite() {
       const usersJson = (await usersViaKey.json()) as {
         users: Array<{ passwordHash?: unknown; learningState?: { securityMeta?: unknown } }>;
       };
-      assert.equal(usersJson.users.length, 2);
+      assert.equal(usersJson.users.length, 3);
       for (const u of usersJson.users) {
         assert.equal(u.passwordHash, undefined, 'passwordHash must never be exposed');
         assert.equal(u.learningState?.securityMeta, undefined, 'securityMeta must never be exposed');
