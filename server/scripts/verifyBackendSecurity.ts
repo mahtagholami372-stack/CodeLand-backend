@@ -1553,6 +1553,7 @@ async function runSecuritySuite() {
           usedHint: false,
         }),
       });
+      console.log('[sec-test] completion response:', resComplete.status, await resComplete.clone().text());
       assert.equal(resComplete.status, 200);
       const completeJson = (await resComplete.json()) as { passed: boolean; xpEarned: number };
       assert.equal(completeJson.passed, true);

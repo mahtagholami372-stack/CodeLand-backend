@@ -12,7 +12,11 @@ import {
   Terminal,
 } from 'lucide-react';
 import type { ApiEndpointDoc, HttpMethod } from '../server/openapi';
-import { LearningSystemPreview } from './components/LearningSystemPreview';
+const LearningSystemPreview = React.lazy(() =>
+  import('./components/LearningSystemPreview').then((module) => ({
+    default: module.LearningSystemPreview,
+  })),
+);
 
 interface DocsMetaResponse {
   title: string;
@@ -317,7 +321,11 @@ export function App() {
   }
 
   if (workspaceMode === 'preview') {
-    return <LearningSystemPreview onSwitchToDocs={() => setWorkspaceMode('docs')} />;
+    return (
+      <React.Suspense fallback={<div className="min-h-screen flex items-center justify-center">در حال بارگذاری...</div>}>
+        <LearningSystemPreview onSwitchToDocs={() => setWorkspaceMode('docs')} />
+      </React.Suspense>
+    );
   }
 
   return (

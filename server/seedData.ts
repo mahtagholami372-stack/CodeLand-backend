@@ -10,6 +10,10 @@ import type {
 } from '../src/shared/codelandTypes.ts';
 import { SEED_LEVELS_WEB } from './seedLevelsWeb.ts';
 import { SEED_LEVELS_MOBILE_TOOLS } from './seedLevelsMobileTools.ts';
+import { SEED_LEVELS_INTERMEDIATE } from './seedLevelsIntermediate.ts';
+import { SEED_LEVELS_ADVANCED } from './seedLevelsAdvanced.ts';
+import { SEED_LEVELS_PROJECTS } from './seedLevelsProjects.ts';
+import { SEED_LEVELS_PROFESSIONAL } from './seedLevelsProfessional.ts';
 import { enrichLevelPedagogy } from './pedagogyEnricher.ts';
 
 export const SRS_INTERVAL_LADDER_DAYS = [1, 3, 7, 14, 30] as const;
@@ -579,7 +583,15 @@ export const SEED_REGIONS: RegionRecord[] = [
 export const SEED_LEVELS: LevelRecord[] = [
   ...SEED_LEVELS_WEB,
   ...SEED_LEVELS_MOBILE_TOOLS,
-].map(enrichLevelPedagogy);
+  ...SEED_LEVELS_INTERMEDIATE,
+  ...SEED_LEVELS_ADVANCED,
+  ...SEED_LEVELS_PROJECTS,
+  ...SEED_LEVELS_PROFESSIONAL,
+].map(enrichLevelPedagogy).map((level) => ({
+  ...level,
+  seasonNumber: level.seasonNumber ?? 1,
+  seasonTitleFa: level.seasonTitleFa ?? 'فصل ۱ · شروع از صفر',
+}));
 
 export const SEED_DAILY_TIPS: DailyTipRecord[] = [
   {

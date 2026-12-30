@@ -429,17 +429,9 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
     this.seedPromise = (async () => {
       try {
-        const existing = await this.dbClient
-          .select({ id: appConfig.id })
-          .from(appConfig)
-          .where(eq(appConfig.id, 1))
-          .limit(1);
-
-        if (existing.length > 0) {
-          this.seededVerified = true;
-          return;
-        }
-
+        // Also check for newly added seed IDs on an already-initialized database.
+        // Every insert below uses ON CONFLICT DO NOTHING, so existing lesson content
+        // and administrator edits are preserved; only missing records are added.
         const initial = createInitialDatabase();
         await this.dbClient.transaction(async (tx) => {
           await tx
@@ -498,6 +490,8 @@ export class PostgresStorageAdapter implements StorageAdapter {
                     difficulty: l.difficulty,
                     unitNumber: l.unitNumber,
                     unitTitleFa: l.unitTitleFa,
+                    seasonNumber: l.seasonNumber,
+                    seasonTitleFa: l.seasonTitleFa,
                     nodeType: l.nodeType,
                     prerequisiteLevelIds: l.prerequisiteLevelIds,
                     whyLearnFa: l.whyLearnFa,
@@ -856,6 +850,8 @@ export class PostgresStorageAdapter implements StorageAdapter {
             difficulty: level.difficulty,
             unitNumber: level.unitNumber,
             unitTitleFa: level.unitTitleFa,
+            seasonNumber: level.seasonNumber,
+            seasonTitleFa: level.seasonTitleFa,
             nodeType: level.nodeType,
             prerequisiteLevelIds: level.prerequisiteLevelIds,
             whyLearnFa: level.whyLearnFa,
@@ -907,6 +903,8 @@ export class PostgresStorageAdapter implements StorageAdapter {
               difficulty: level.difficulty,
               unitNumber: level.unitNumber,
               unitTitleFa: level.unitTitleFa,
+              seasonNumber: level.seasonNumber,
+              seasonTitleFa: level.seasonTitleFa,
               nodeType: level.nodeType,
               prerequisiteLevelIds: level.prerequisiteLevelIds,
               whyLearnFa: level.whyLearnFa,
@@ -1902,6 +1900,8 @@ export class PostgresStorageAdapter implements StorageAdapter {
             difficulty: level.difficulty,
             unitNumber: level.unitNumber,
             unitTitleFa: level.unitTitleFa,
+            seasonNumber: level.seasonNumber,
+            seasonTitleFa: level.seasonTitleFa,
             nodeType: level.nodeType,
             prerequisiteLevelIds: level.prerequisiteLevelIds,
             whyLearnFa: level.whyLearnFa,

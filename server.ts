@@ -2005,6 +2005,20 @@ export async function createServer(options?: {
         storage.getConfig(),
       ]);
 
+      const alreadyCompleted = user.completedLevelIds.includes(level.id);
+      const missingPrerequisiteLevelIds = (level.prerequisiteLevelIds ?? []).filter(
+        (prerequisiteId) => !user.completedLevelIds.includes(prerequisiteId),
+      );
+      if (!alreadyCompleted && missingPrerequisiteLevelIds.length > 0) {
+        res.status(403).json({
+          error: 'این درس هنوز باز نشده است؛ ابتدا مراحل پیش‌نیاز را کامل کنید.',
+          code: 'LESSON_LOCKED',
+          levelId: level.id,
+          missingPrerequisiteLevelIds,
+        });
+        return;
+      }
+
       const region = allRegions.find((r) => r.id === level.regionId);
       const effectiveEntitlements = getEffectiveEntitlements(user);
       if (region?.isPremium && !effectiveEntitlements.premiumRegionsUnlocked) {
@@ -2039,8 +2053,6 @@ export async function createServer(options?: {
       const passThreshold = Math.ceil(level.questions.length * 0.6);
       const passed = correctCount >= passThreshold;
       const perfectQuiz = correctCount === level.questions.length;
-      const alreadyCompleted = user.completedLevelIds.includes(level.id);
-
       let xpEarned = 0;
       let newlyUnlockedRegionId: string | null = null;
       let showInterstitialAd = false;
@@ -2059,8 +2071,12 @@ export async function createServer(options?: {
         user.xp += xpEarned;
         recordDailyXpAndActiveDate(user, todayTehran, xpEarned);
 
-        const regionLevels = allLevels.filter((l) => l.regionId === level.regionId);
-        const regionCompleted = regionLevels.every((l) => user.completedLevelIds.includes(l.id));
+        const seasonOneLevels = allLevels.filter(
+          (l) => l.regionId === level.regionId && (l.seasonNumber ?? 1) === 1,
+        );
+        const regionCompleted = seasonOneLevels.length > 0 && seasonOneLevels.every(
+          (l) => user.completedLevelIds.includes(l.id),
+        );
         if (regionCompleted && region) {
           const sortedRegions = [...allRegions].sort((a, b) => a.orderIndex - b.orderIndex);
           const nextRegion = sortedRegions.find((r) => r.orderIndex > region.orderIndex);
@@ -3673,6 +3689,20 @@ export async function createServer(options?: {
         return;
       }
 
+      const alreadyCompleted = user.completedLevelIds.includes(level.id);
+      const missingPrerequisiteLevelIds = (level.prerequisiteLevelIds ?? []).filter(
+        (prerequisiteId) => !user.completedLevelIds.includes(prerequisiteId),
+      );
+      if (!alreadyCompleted && missingPrerequisiteLevelIds.length > 0) {
+        res.status(403).json({
+          error: 'این درس هنوز باز نشده است؛ ابتدا مراحل پیش‌نیاز را کامل کنید.',
+          code: 'LESSON_LOCKED',
+          levelId: level.id,
+          missingPrerequisiteLevelIds,
+        });
+        return;
+      }
+
       const region = allRegions.find((r) => r.id === level.regionId);
       const effectiveEntitlements = getEffectiveEntitlements(user);
       if (region?.isPremium && !effectiveEntitlements.premiumRegionsUnlocked) {
@@ -3802,6 +3832,7 @@ export async function createServer(options?: {
       const body = (req.body || {}) as {
         userId?: unknown;
         levelId?: unknown;
+        answers?: unknown;
         clientEventId?: unknown;
       };
       const resolved = await resolveAuthenticatedUser(req, storage, {
@@ -3854,6 +3885,48 @@ export async function createServer(options?: {
       const level = await storage.getLevelById(levelId);
       if (!level) {
         res.status(404).json({ error: 'Level not found.' });
+        return;
+      }
+
+      const alreadyCompleted = user.completedLevelIds.includes(level.id);
+      const missingPrerequisiteLevelIds = (level.prerequisiteLevelIds ?? []).filter(
+        (prerequisiteId) => !user.completedLevelIds.includes(prerequisiteId),
+      );
+      if (!alreadyCompleted && missingPrerequisiteLevelIds.length > 0) {
+        res.status(403).json({
+          error: 'این درس هنوز باز نشده است؛ ابتدا مراحل پیش‌نیاز را کامل کنید.',
+          code: 'LESSON_LOCKED',
+          levelId: level.id,
+          missingPrerequisiteLevelIds,
+        });
+        return;
+      }
+
+      // Grade the multiple-choice quiz on the server too; do not trust a local pass flag.
+      if (!Array.isArray(body.answers) || body.answers.length !== level.questions.length) {
+        res.status(400).json({
+          error: `Expected ${level.questions.length} answers for level ${level.id}.`,
+        });
+        return;
+      }
+      const answers = body.answers.map((value) => Number(value));
+      if (answers.some((value, index) => !Number.isInteger(value) || value < 0 || value >= level.questions[index].optionsFa.length)) {
+        res.status(400).json({ error: 'One or more quiz answers are invalid.' });
+        return;
+      }
+      const correctCount = level.questions.reduce(
+        (count, question, index) => count + (answers[index] === question.correctIndex ? 1 : 0),
+        0,
+      );
+      const totalQuestions = level.questions.length;
+      const passThreshold = Math.ceil(totalQuestions * 0.6);
+      if (correctCount < passThreshold) {
+        res.status(422).json({
+          error: `برای قبولی حداقل ${passThreshold} پاسخ درست لازم است.`,
+          correctCount,
+          totalQuestions,
+          passThreshold,
+        });
         return;
       }
 
@@ -3915,9 +3988,10 @@ export async function createServer(options?: {
       }
 
       const perfectQuiz =
-        totalExercises > 0 && verifiedCorrectCount === totalExercises && !hasUnrepairedLevelMistake;
-      const alreadyCompleted = user.completedLevelIds.includes(level.id);
-
+        correctCount === totalQuestions &&
+        totalExercises > 0 &&
+        verifiedCorrectCount === totalExercises &&
+        !hasUnrepairedLevelMistake;
       applyDailyActivityStreak(user, todayTehran);
       if (!alreadyCompleted) {
         user.completedLevelIds.push(level.id);
@@ -3932,8 +4006,14 @@ export async function createServer(options?: {
       recordDailyXpAndActiveDate(user, todayTehran, xpEarned);
 
       let newlyUnlockedRegionId: string | null = null;
-      const regionLevels = allLevels.filter((l) => l.regionId === level.regionId);
-      if (region && regionLevels.every((l) => user.completedLevelIds.includes(l.id))) {
+      const seasonOneLevels = allLevels.filter(
+        (l) => l.regionId === level.regionId && (l.seasonNumber ?? 1) === 1,
+      );
+      if (
+        region &&
+        seasonOneLevels.length > 0 &&
+        seasonOneLevels.every((l) => user.completedLevelIds.includes(l.id))
+      ) {
         const sortedRegions = [...allRegions].sort((a, b) => a.orderIndex - b.orderIndex);
         const nextRegion = sortedRegions.find((r) => r.orderIndex > region.orderIndex);
         if (
@@ -3956,6 +4036,9 @@ export async function createServer(options?: {
         isCapstone,
         alreadyCompleted,
         perfectQuiz,
+        correctCount,
+        totalQuestions,
+        passThreshold,
         verifiedCorrectCount,
         totalExercises,
         xpEarned,

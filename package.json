@@ -18,6 +18,8 @@
     "test:auth": "tsx server/scripts/verifyAuthTokenRotation.ts",
     "test:security": "tsx server/scripts/verifyBackendSecurity.ts",
     "db:migrate:admin-sessions": "tsx server/scripts/applyAdminSessionMigration.ts",
+    "curriculum:verify": "tsx server/scripts/verifyCurriculum.ts",
+    "curriculum:export": "tsx server/scripts/exportCurriculum.ts",
     "db:migrate:google-auth": "tsx server/scripts/applyGoogleAuthMigration.ts"
   },
   "dependencies": {

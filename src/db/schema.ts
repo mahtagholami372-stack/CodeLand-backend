@@ -28,6 +28,8 @@ export interface LevelLearningMetadata {
   difficulty?: DifficultyTier;
   unitNumber?: number;
   unitTitleFa?: string;
+  seasonNumber?: number;
+  seasonTitleFa?: string;
   nodeType?: NodeKind;
   prerequisiteLevelIds?: string[];
   whyLearnFa?: string;
